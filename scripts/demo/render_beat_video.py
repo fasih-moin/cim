@@ -706,7 +706,7 @@ def render(work: Path) -> list[Clip]:
                                     "C5 cim status; the hash chain verifies. C6 this video.",
                                     f"Checks printed in this recording: {checks(work)}.",
                                 ],
-                                "github.com/ContinuousIntegrityMonitor/Final_Year_Project",
+                                "github.com/fasih-moin/cim",
                             ),
                             9.0,
                         )
