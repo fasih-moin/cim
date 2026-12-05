@@ -34,6 +34,7 @@ TOP_FOLDERS = [
     ("docs/results/", "[JOINT] generated result files (regenerate, never hand-edit)"),
     ("docs/plan/", "[JOINT] the project plan PDF"),
     ("docs/mockups/", "[JOINT] UI mock-ups"),
+    ("docs/phase2/", "[F] Phase 2 (FYP II): progress log, research, design, live-test report"),
     ("progress/", "[JOINT] single source of truth for status: tasks/, milestones/, weekly/"),
     ("history/", "[JOINT] audit log entries + weekly digests"),
     ("logs/", "[JOINT] GITIGNORED runtime output, created on first run"),
