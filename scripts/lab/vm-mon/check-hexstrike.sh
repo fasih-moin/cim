@@ -17,7 +17,7 @@ cd "$HOME"
 "$UV" run --quiet --project "$HOME/cim" python - <<'PY'
 import asyncio, os, sys
 from pathlib import Path
-from mcp.client.session import ClientSession
+from mcp import Client
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
 home = Path.home()
@@ -31,8 +31,7 @@ params = StdioServerParameters(
 
 async def main() -> int:
     with open(os.devnull, "w") as quiet:
-        async with stdio_client(params, errlog=quiet) as (r, w), ClientSession(r, w) as s:
-            await s.initialize()
+        async with Client(stdio_client(params, errlog=quiet)) as s:
             tools = (await s.list_tools()).tools
     print(f"check-hexstrike: tools/list through cim proxy: {len(tools)} tools")
     return 0 if len(tools) >= 150 else 1

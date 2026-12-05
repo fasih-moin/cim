@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server import MCPServer
 
-server = FastMCP("cim-proxy-test")
+server = MCPServer("cim-proxy-test")
 
 
 @server.tool()
