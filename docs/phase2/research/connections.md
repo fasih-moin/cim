@@ -195,13 +195,14 @@ from mcp import Client, StdioServerParameters
 from mcp.client.subscriptions import ToolsListChanged
 
 params = StdioServerParameters(command="systemd-run", args=[...], env={...})
-async with Client(params) as client:                       # connects; mode="auto"
-    page = await client.list_tools(cursor=None)            # .tools, .next_cursor
+async with Client(params) as client:  # connects; mode="auto"
+    page = await client.list_tools(cursor=None)  # .tools, .next_cursor
     result = await client.call_tool("add", {"a": 1, "b": 2}, read_timeout_seconds=30)
     # result.is_error, result.content, result.structured_content
-    async with client.listen(tools_list_changed=True) as sub:   # 2026-07-28 servers only
+    async with client.listen(tools_list_changed=True) as sub:  # 2026-07-28 servers only
         async for event in sub:
-            if isinstance(event, ToolsListChanged): ...         # re-fetch and re-pin
+            if isinstance(event, ToolsListChanged):
+                ...  # re-fetch and re-pin
 ```
 
 There is no public `Client.discover()`. The probe result is kept on
