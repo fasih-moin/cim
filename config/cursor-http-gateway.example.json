@@ -1,0 +1,20 @@
+{
+  "db": "logs/cursor-http.sqlite",
+  "host": "127.0.0.1",
+  "port": 8877,
+  "routes": [
+    {
+      "id": "example-remote",
+      "upstream": "https://mcp.example.com/mcp",
+      "origin": "cursor",
+      "root": "cursor-example-remote",
+      "authorization_env": "CIM_MCP_AUTH_EXAMPLE"
+    },
+    {
+      "id": "example-local",
+      "upstream": "http://127.0.0.1:8000/mcp/",
+      "origin": "cursor",
+      "root": "cursor-example-local"
+    }
+  ]
+}

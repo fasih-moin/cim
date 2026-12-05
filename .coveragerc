@@ -1,0 +1,13 @@
+# Coverage settings. Kept here, not in pyproject.toml: pytest-cov hands this
+# file to subprocesses only when it exists at its default path (.coveragerc).
+# Without it, a subprocess whose cwd is a temp folder finds no config, records
+# without branch data, and the combine step fails with "Can't combine
+# statement coverage data with branch data" (tests/common/test_coverage_config.py).
+
+[run]
+source = cim
+branch = True
+
+[report]
+fail_under = 60
+show_missing = True

@@ -1,0 +1,73 @@
+# Virtualenv
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+dist/
+build/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.cache/
+
+# Secrets and local env
+.env
+*.pem
+*.key
+
+# Runtime / experiments (plan Sec 5.6–5.7)
+logs/
+scratch/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+.cursor/
+*.swp
+
+# VMs, media, large lab artefacts
+*.qcow2
+*.vmdk
+*.vdi
+*.ova
+*.iso
+*.mp4
+*.mov
+videos/
+vm-images/
+
+# Agent skill bodies (names listed in docs/SKILLS_MANIFEST.txt)
+.agents/skills/
+.agents/skills-lock.json
+
+# Local scratch / one-off helper scripts (not part of product CI)
+_plan_extract.txt
+scripts/_*
+
+# Personal study notes — never push
+WHAT_TO_LEARN.md
+
+# The operator's own CIM config (cim.example.toml is the tracked template)
+/cim.toml
+
+# FYP I deliverables kept local (presentation, advisor questions, overview)
+/FYP1_Presentation.pptx
+/FYP1_Advisor_Questions.docx
+/FYP1_Advisor_Questions.pdf
+/PROJECT_OVERVIEW.docx
+/PROJECT_OVERVIEW.md
+/FYP1_FINAL_WEEK_PLAN.md
+
+# Built report (regenerate with scripts/report/build.py)
+docs/report/build/
+
+# Personal HTTP gateway routes (copy config/cursor-http-gateway.example.json)
+config/cursor-http-gateway.json

@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="760" viewBox="0 0 1200 760" font-family="Liberation Sans, Arial, sans-serif">
+  <title>CIM architecture: what runs on the monitored host (Phase 1)</title>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#333"/>
+    </marker>
+    <style>
+      .box { fill: #ffffff; stroke: #333; stroke-width: 2; rx: 8; }
+      .ext { fill: #f2f2f2; stroke: #777; stroke-width: 2; stroke-dasharray: 6 4; rx: 8; }
+      .mcp { fill: #e8f0fb; stroke: #2f5d9b; stroke-width: 2; rx: 8; }
+      .skl { fill: #eaf6ec; stroke: #2e7d43; stroke-width: 2; rx: 8; }
+      .cmn { fill: #fff6e0; stroke: #a07000; stroke-width: 2; rx: 8; }
+      .t { font-size: 20px; font-weight: bold; fill: #111; }
+      .s { font-size: 16px; fill: #333; }
+      .h { font-size: 15px; fill: #555; font-style: italic; }
+      .ln { stroke: #333; stroke-width: 2; fill: none; marker-end: url(#arrow); }
+      .dl { stroke: #333; stroke-width: 2; fill: none; stroke-dasharray: 5 4; marker-end: url(#arrow); }
+    </style>
+  </defs>
+
+  <!-- host boundary -->
+  <rect x="20" y="20" width="1160" height="720" fill="none" stroke="#999" stroke-width="2" rx="14"/>
+  <text x="40" y="50" class="h">Monitored host (VM-MON in the lab)</text>
+
+  <!-- agent -->
+  <rect x="470" y="70" width="260" height="80" class="ext"/>
+  <text x="600" y="105" text-anchor="middle" class="t">AI agent client</text>
+  <text x="600" y="130" text-anchor="middle" class="s">Cursor, Claude, or a test harness</text>
+
+  <!-- MCP side -->
+  <rect x="60" y="210" width="340" height="110" class="mcp"/>
+  <text x="230" y="245" text-anchor="middle" class="t">cim proxy / cim http-gateway</text>
+  <text x="230" y="272" text-anchor="middle" class="s">forwards every frame unchanged;</text>
+  <text x="230" y="294" text-anchor="middle" class="s">captures tools/list and tools/call</text>
+
+  <rect x="60" y="370" width="340" height="70" class="ext"/>
+  <text x="230" y="402" text-anchor="middle" class="t">MCP server</text>
+  <text x="230" y="425" text-anchor="middle" class="s">e.g. HexStrike AI (pinned commit)</text>
+
+  <!-- skills side -->
+  <rect x="800" y="210" width="340" height="110" class="skl"/>
+  <text x="970" y="245" text-anchor="middle" class="t">cim skills exec</text>
+  <text x="970" y="272" text-anchor="middle" class="s">runs a helper in its own cgroup</text>
+  <text x="970" y="294" text-anchor="middle" class="s">under strace (programs, writes, sockets)</text>
+
+  <rect x="800" y="370" width="340" height="70" class="ext"/>
+  <text x="970" y="402" text-anchor="middle" class="t">Skill helper script</text>
+  <text x="970" y="425" text-anchor="middle" class="s">from a skill directory</text>
+
+  <rect x="800" y="490" width="340" height="80" class="skl"/>
+  <text x="970" y="522" text-anchor="middle" class="t">Skills inventory + watcher</text>
+  <text x="970" y="548" text-anchor="middle" class="s">file hashes; inotify + periodic sweep</text>
+
+  <!-- common -->
+  <rect x="430" y="370" width="340" height="110" class="cmn"/>
+  <text x="600" y="405" text-anchor="middle" class="t">Shared scorer</text>
+  <text x="600" y="432" text-anchor="middle" class="s">z-score + never-seen values,</text>
+  <text x="600" y="454" text-anchor="middle" class="s">warm-up 30, window 100, z ≥ 4</text>
+
+  <rect x="430" y="530" width="340" height="100" class="cmn"/>
+  <text x="600" y="565" text-anchor="middle" class="t">Evidence store (SQLite)</text>
+  <text x="600" y="592" text-anchor="middle" class="s">append-only records,</text>
+  <text x="600" y="614" text-anchor="middle" class="s">SHA-256 hash chain</text>
+
+  <rect x="60" y="530" width="340" height="100" class="cmn"/>
+  <text x="230" y="565" text-anchor="middle" class="t">cim watch</text>
+  <text x="230" y="592" text-anchor="middle" class="s">supervises the collectors;</text>
+  <text x="230" y="614" text-anchor="middle" class="s">restarts them, records each restart</text>
+
+  <rect x="430" y="665" width="340" height="60" class="box"/>
+  <text x="600" y="702" text-anchor="middle" class="t">cim status · events · dashboard</text>
+
+  <!-- arrows -->
+  <path d="M520 150 L300 210" class="ln"/>
+  <path d="M680 150 L900 210" class="ln"/>
+  <path d="M230 320 L230 370" class="ln"/>
+  <path d="M970 320 L970 370" class="ln"/>
+  <path d="M400 290 L470 370" class="ln"/>
+  <path d="M800 290 L730 370" class="ln"/>
+  <path d="M600 480 L600 530" class="ln"/>
+  <path d="M800 540 L770 560" class="ln"/>
+  <path d="M400 580 L430 580" class="dl"/>
+  <path d="M600 630 L600 665" class="ln"/>
+</svg>
