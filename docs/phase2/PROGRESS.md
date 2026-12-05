@@ -54,3 +54,52 @@ Newest entry last. Each entry: date, milestone, then done / in progress / blocke
 
 **Next**
 - Owner merges the PR; Part 3a research (`docs/phase2/research/connections.md`).
+
+## 2026-12-06: Part 2 merged; Part 3a research; Part 3b design
+
+**Done**
+- PR #1 squash-merged as `7e04341`. The owner asked Claude to merge it this one time; every
+  other PR is merged by the owner.
+- Found: the repo is **private on GitHub Free**, where rulesets and branch protection are
+  unavailable (API returns 403). `push-gate`/`merge-gate` cannot be required until the repo moves
+  to GitHub Pro (free through the GitHub Student Developer Pack) or becomes public.
+- 3a research: `docs/phase2/research/connections.md`.
+  - MCP `2026-07-28` is stateless: no `initialize`, `server/discover` required.
+  - `mcp` 2.3.0 is the current SDK.
+  - Covers the Agent Skills spec, the gateway mechanisms to borrow, and a map of the Phase 1
+    code to reuse.
+  - Claude tool names cannot contain dots.
+- Owner decisions:
+  - Worker model: Claude Sonnet 5.5 at effort `low`.
+  - Move to `mcp>=2.3,<3`.
+  - Keep the Phase 1 proxy and gateway as an observe-only path.
+- 3b design: `docs/phase2/design/connections.md`, covering:
+  - the broker daemon, which is the only path;
+  - sandboxed stdio servers (systemd user scope with limits, plus `bwrap`), both checked on
+    this machine;
+  - full-definition pins with quarantine;
+  - the `broker` event kind with HMAC content hashes on the Phase 1 chain, anchors and
+    `cim log verify`;
+  - auto-disconnect triggers, the worker loop, the CLI and dashboard page, a threat model,
+    tests, and the PR plan A–I;
+  - decisions D1–D10 for the owner.
+- PR-A (`build(deps): move to the MCP Python SDK 2.x`) is ready on its own branch:
+  - the test server is on `MCPServer`;
+  - the clients are on `Client`;
+  - the proxy records `server/discover` sessions;
+  - 543 tests pass locally.
+- Found: the pre-commit ruff (v0.9.10) and the locked ruff (0.16.10) sort `mcp` imports
+  differently, because `tests/mcp/` makes `mcp` look first-party. PR-A sets
+  `known-third-party = ["mcp"]` so both versions agree.
+
+**In progress**
+- The research and design PR (owner review; merging it approves the design).
+- The PR-A PR.
+
+**Blocked**
+- Nothing.
+
+**Next**
+- After design approval, PR-B (`feat(connections): add the connection registry`).
+- Proposed small follow-up: make the pre-commit hook run the locked ruff, so there is only one
+  ruff version.
