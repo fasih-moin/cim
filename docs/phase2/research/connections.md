@@ -33,8 +33,9 @@ vendor repositories) are linked inline. Points taken from secondary or summarise
    pinning cannot catch a definition that is poisoned the first time it is seen, and it cannot
    catch a change in behaviour behind an unchanged definition.
 5. **Worker model: Phase 1 configures none.** There is only an empty Ollama `adjudicator`
-   placeholder. Proposal: **Claude Opus 5.5 (`claude-opus-5-5`) on the Messages API, with a
-   tool-use loop CIM runs itself**, so the broker gates every call. **Claude tool names must
+   placeholder. **Decided (2026-12-06): Claude Sonnet 5.5 (`claude-sonnet-5-5`) at effort
+   `low`, on the Messages API, with a tool-use loop CIM runs itself**, so the broker gates every
+   call. **Claude tool names must
    match `^[a-zA-Z0-9_-]{1,128}$`**, so `mcp.<server>.<tool>` cannot be used as a model-facing name
    (use `mcp__<server>__<tool>`).
 6. **Phase 1 already has most of the evidence plane:** canonical JSON, the event envelope, an
@@ -328,14 +329,16 @@ None. `src/cim/adjudicator/__init__.py` is a one-line placeholder ("LLM adjudica
 (T-32)"), and `.env.example` has commented-out `OLLAMA_HOST`/`OLLAMA_MODEL` marked "Phase 2
 only". No Anthropic, OpenAI or Ollama client code exists.
 
-### 5.2 Proposal (to confirm): Claude via the Anthropic Messages API, with CIM running the tool loop
+### 5.2 Decision: Claude via the Anthropic Messages API, with CIM running the tool loop
 
 Sources: [Define tools](https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools),
 [API primer](https://platform.claude.com/docs/en/claude_api_primer).
 
-- **Model:** Claude Opus 5.5 (`claude-opus-5-5`, $4 / $20 per million input/output tokens).
-  Thinking is always on; depth is set with `output_config.effort` (default `medium`, which we
-  set explicitly).
+- **Model (owner's choice, 2026-12-06):** Claude Sonnet 5.5 (`claude-sonnet-5-5`, $2 / $10
+  per million input/output tokens) with `output_config.effort = "low"`, kept configurable. On
+  this model `thinking: {type: "disabled"}` returns a 400 (`{type: "between_tools"}` is the
+  thinking-off mode), and effort defaults to `high` if unset, so CIM always sends it explicitly.
+  The original proposal was Claude Opus 5.5.
 - **Loop:** CIM runs the `stop_reason == "tool_use"` loop itself rather than handing it to a
   hosted agent. The Claude docs recommend the manual loop when you need human-in-the-loop
   approval, custom logging or conditional execution, which is the broker's whole job. Each
@@ -350,7 +353,8 @@ Sources: [Define tools](https://platform.claude.com/docs/en/agents-and-tools/too
   `mcp.<server>.<tool>` and `skill.<name>`, and rejects names that are too long or collide after
   sanitising.
 - **Model-specific API rules:** forced `tool_choice` (`any`/`tool`) returns a 400 on this model,
-  so use `auto`. Handle `stop_reason: "refusal"`; server-side fallbacks (`fallbacks: "default"`,
+  so use `auto`. Handle `stop_reason: "refusal"` (Claude Sonnet 5.5 reports `stop_details`
+  categories such as `cyber` and `general_harms`); server-side fallbacks (`fallbacks: "default"`,
   beta `server-side-fallback-2026-07-01`) are available. Parse tool inputs as JSON, never by
   string matching.
 - **Credentials:** `ant auth login` (Claude Console sign-in, no key to handle) or
@@ -381,14 +385,13 @@ Sources: [Define tools](https://platform.claude.com/docs/en/agents-and-tools/too
 
 ---
 
-## 7. Open questions for the owner
+## 7. Owner decisions (2026-12-06)
 
-1. **Worker model:** confirm Claude Opus 5.5 on the Messages API, or choose another model
-   (section 5).
-2. **MCP SDK:** approve moving to `mcp>=2.3,<3` as the first implementation PR (tests and
-   scripts migrate; `src/cim` is unaffected).
-3. **Phase 1 proxy and gateway:** keep them as an observe-only path next to the broker (the
-   recommendation), or retire them.
+1. **Worker model:** Claude Sonnet 5.5 (`claude-sonnet-5-5`), effort `low`, through the
+   Messages API with CIM's own tool loop (section 5.2).
+2. **MCP SDK:** move to `mcp>=2.3,<3` as the first implementation PR (tests and scripts migrate;
+   `src/cim` is unaffected).
+3. **Phase 1 proxy and gateway:** kept as an observe-only path next to the broker.
 
 ## Sources
 
