@@ -112,7 +112,11 @@ class CaptureFailure:
 
 @dataclass(frozen=True)
 class SessionCaptured:
-    """Result of one ``initialize`` handshake (contract 1.1 session record)."""
+    """What one session's handshake showed (contract 1.1 session record).
+
+    The handshake is ``initialize`` up to MCP 2025-11-25 and ``server/discover`` from
+    2026-07-28, where there is no ``initialize``. Both give one record of the same shape.
+    """
 
     server_name: str
     server_version: str
@@ -129,6 +133,9 @@ _EVENT_NAMES = {
     SessionCaptured: "initialize",
 }
 FAILED_CODE = "proxy_capture_failed"
+# MCP 2026-07-28 reserved `_meta` keys (basic/index: request and result metadata).
+PROTOCOL_VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
+SERVER_INFO_KEY = "io.modelcontextprotocol/serverInfo"
 
 
 @dataclass(frozen=True)
@@ -162,7 +169,7 @@ class Capture:
     the default session ``""`` (one process, one Capture).
     """
 
-    _TRACKED = frozenset({"tools/list", "tools/call", "initialize"})
+    _TRACKED = frozenset({"tools/list", "tools/call", "initialize", "server/discover"})
 
     def __init__(self, clock: Clock = time.monotonic_ns) -> None:
         self._clock = clock
@@ -206,6 +213,8 @@ class Capture:
             return []
         if pending.method == "initialize":
             return self._session(body)
+        if pending.method == "server/discover":
+            return self._discovered(pending, body)
         if pending.method == "tools/list":
             result = body.get("result")
             tools = result.get("tools") if isinstance(result, dict) else None
@@ -237,6 +246,38 @@ class Capture:
         name = info.get("name")
         version = info.get("version")
         protocol = result.get("protocolVersion")
+        caps = result.get("capabilities")
+        return [
+            SessionCaptured(
+                server_name=name if isinstance(name, str) and name else "unknown",
+                server_version=version if isinstance(version, str) and version else "unknown",
+                protocol_version=(
+                    protocol if isinstance(protocol, str) and protocol else "unknown"
+                ),
+                capabilities=caps if isinstance(caps, dict) else {},
+            )
+        ]
+
+    @staticmethod
+    def _discovered(pending: _Pending, body: dict[str, Any]) -> list[CaptureEvent]:
+        """A 2026-07-28 ``server/discover`` result as a session record.
+
+        The server names itself in the result's ``_meta``. The protocol version is the one the
+        client sent in its request ``_meta``: a server that does not support it answers with
+        an error instead of a result, and an error is not a session.
+        """
+        result = body.get("result")
+        if not isinstance(result, dict):
+            return []
+        meta = result.get("_meta")
+        info = meta.get(SERVER_INFO_KEY) if isinstance(meta, dict) else None
+        if not isinstance(info, dict):
+            info = {}
+        params = pending.params if isinstance(pending.params, dict) else {}
+        asked = params.get("_meta")
+        protocol = asked.get(PROTOCOL_VERSION_KEY) if isinstance(asked, dict) else None
+        name = info.get("name")
+        version = info.get("version")
         caps = result.get("capabilities")
         return [
             SessionCaptured(

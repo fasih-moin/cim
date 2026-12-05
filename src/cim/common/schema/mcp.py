@@ -44,7 +44,9 @@ class McpArtefactPayload(_Strict):
 
 
 class McpSessionPayload(_Strict):
-    """kind = 'artefact', record = 'session': what one proxied session's `initialize` showed.
+    """kind = 'artefact', record = 'session': what one proxied session's handshake showed.
+
+    The handshake is `initialize` (MCP up to 2025-11-25) or `server/discover` (2026-07-28).
 
     v1.1 (Hamza's request, row 3). Lets C2 show which server build a session talked to.
     """
