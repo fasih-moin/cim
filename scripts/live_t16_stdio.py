@@ -17,9 +17,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from mcp.client.stdio import stdio_client
-
-from mcp import ClientSession, StdioServerParameters
+from mcp import Client, StdioServerParameters
 
 
 def _venv_python(repo: Path) -> Path:
@@ -58,8 +56,7 @@ async def main(repo: Path, db: Path) -> int:
         env=env,
         cwd=str(repo),
     )
-    async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
-        await session.initialize()
+    async with Client(params) as session:
         tools = await session.list_tools()
         print("tools:", [t.name for t in tools.tools])
         for i in range(35):

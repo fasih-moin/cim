@@ -9,7 +9,7 @@ description = "Continuous Integrity Monitor — MCP and skills-side security"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "mcp>=1.6.0,<2",
+    "mcp>=2.3,<3",
     "pydantic>=2.10.0,<3",
     "typer>=0.15.0,<1",
     "watchfiles>=1.0.0,<2",
@@ -51,6 +51,11 @@ src = ["src", "tests", "scripts"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.isort]
+# tests/mcp/ makes `mcp` look first-party; the pinned pre-commit ruff and the locked ruff then
+# disagree on where SDK imports go. Name the SDK as third-party so every ruff version agrees.
+known-third-party = ["mcp"]
 
 [tool.mypy]
 python_version = "3.12"

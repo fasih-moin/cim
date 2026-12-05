@@ -48,7 +48,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from mcp.client.session import ClientSession
+from mcp import Client
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
 HOME = Path.home()
@@ -117,15 +117,11 @@ def plan(rng: random.Random) -> list[tuple[str, dict[str, Any]]]:
 async def session(calls: list[tuple[str, dict[str, Any]]]) -> list[bool]:
     errors: list[bool] = []
     with open(os.devnull, "w") as quiet:
-        async with (
-            stdio_client(params(), errlog=quiet) as (read, write),
-            ClientSession(read, write) as s,
-        ):
-            await s.initialize()
+        async with Client(stdio_client(params(), errlog=quiet)) as s:
             await s.list_tools()
             for n, (tool, args) in enumerate(calls, 1):
                 out = await s.call_tool(tool, args)
-                errors.append(bool(out.isError))
+                errors.append(bool(out.is_error))
                 if n % 25 == 0:
                     print(f"  {n}/{len(calls)} calls", flush=True)
     await asyncio.sleep(2)  # the proxy's store writer finishes after the session ends

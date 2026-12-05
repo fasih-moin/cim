@@ -143,8 +143,7 @@ def skills_series(runs: int, work: Path) -> list[Series]:
 
 
 async def _mcp_calls(db: Path, calls: int, seed: int) -> None:
-    from mcp.client.session import ClientSession
-    from mcp.client.stdio import StdioServerParameters, stdio_client
+    from mcp import Client, StdioServerParameters, stdio_client
 
     rng = random.Random(seed)
     env = {
@@ -168,15 +167,11 @@ async def _mcp_calls(db: Path, calls: int, seed: int) -> None:
         cwd=str(REPO),
     )
     with open(os.devnull, "w", encoding="utf-8") as quiet:  # the SDK server logs every call
-        async with (
-            stdio_client(params, errlog=quiet) as (read, write),
-            ClientSession(read, write) as session,
-        ):
+        async with Client(stdio_client(params, errlog=quiet)) as session:
             await _send(session, calls, rng)
 
 
 async def _send(session: Any, calls: int, rng: random.Random) -> None:
-    await session.initialize()
     await session.list_tools()
     for n in range(calls):
         if n % 2 == 0:

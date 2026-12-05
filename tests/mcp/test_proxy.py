@@ -15,12 +15,11 @@ from typing import Any
 
 import anyio
 import pytest
-from mcp.client.stdio import stdio_client
+from mcp import Client, StdioServerParameters
 from mcp.types import TextContent
 
 from cim.common.store import BaselineStore
 from cim.mcp.proxy import Capture, ProxyConfig, allow_call, run_proxy
-from mcp import ClientSession, StdioServerParameters
 
 HERE = Path(__file__).resolve().parent
 FAKE = [sys.executable, str(HERE / "fake_line_server.py")]
@@ -205,20 +204,20 @@ def test_real_mcp_client_session_through_proxy(tmp_path: Path) -> None:
         env={**os.environ, "CIM_PROXY_SERVER_ID": "sdk"},
     )
 
-    async def session() -> tuple[set[str], str]:
+    async def session() -> tuple[set[str], str, str]:
         with anyio.fail_after(60):
-            async with stdio_client(params) as (read, write):
-                async with ClientSession(read, write) as client:
-                    await client.initialize()
-                    listed = await client.list_tools()
-                    result = await client.call_tool("add", {"a": 2, "b": 3})
+            async with Client(params) as client:  # mode "auto": server/discover first
+                listed = await client.list_tools()
+                result = await client.call_tool("add", {"a": 2, "b": 3})
+                protocol = client.protocol_version
         content = result.content[0]
         assert isinstance(content, TextContent)
-        return {tool.name for tool in listed.tools}, content.text
+        return {tool.name for tool in listed.tools}, content.text, protocol
 
-    names, text = anyio.run(session)
+    names, text, protocol = anyio.run(session)
     assert names == {"add", "shout"}
     assert text == "5"
+    assert protocol == "2026-07-28"
     records = _records(db)
     calls = [p for kind, p in records if kind == "behaviour"]
     assert [(c["server_id"], c["tool_id"], c["outcome"]) for c in calls] == [("sdk", "add", "ok")]
