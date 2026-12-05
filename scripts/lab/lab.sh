@@ -12,7 +12,8 @@
 #
 # <vm> is a folder under scripts/lab/ (vm-mon, vm-tgt, listener) holding vm.env, domain.xml,
 # the cloud-init files and the VM's own provisioning and check scripts. Each step is safe to
-# re-run: it skips what already exists. Settings: CIM_REPO_REF (default main), CIM_LAB_IMAGE_URL.
+# re-run: it skips what already exists. Settings: CIM_REPO_URL (default fasih-moin/cim),
+# CIM_REPO_REF (default main), CIM_LAB_IMAGE_URL.
 
 set -euo pipefail
 
@@ -34,7 +35,7 @@ KEY="$HOME/.ssh/cim_lab_ed25519"
 IMAGE_URL="${CIM_LAB_IMAGE_URL:-https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img}"
 IMAGE_NAME="$(basename "$IMAGE_URL")"
 BASE_VOL="ubuntu-24.04-base.img"
-export REPO_URL="https://github.com/ContinuousIntegrityMonitor/Final_Year_Project.git"
+export REPO_URL="${CIM_REPO_URL:-https://github.com/fasih-moin/cim.git}"
 export REPO_REF="${CIM_REPO_REF:-main}"
 HEXSTRIKE_URL="$(sed -n 's/^repo=//p' "$REPO/corpora/mcp/hexstrike.pin")"
 HEXSTRIKE_SHA="$(sed -n 's/^sha=//p' "$REPO/corpora/mcp/hexstrike.pin")"

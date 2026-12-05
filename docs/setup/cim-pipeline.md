@@ -31,7 +31,7 @@ is not evidence (heartbeats, session files, `watch.json`) lives next to it in
 ## 3. Install
 
 ```bash
-git clone https://github.com/ContinuousIntegrityMonitor/Final_Year_Project.git cim
+git clone https://github.com/fasih-moin/cim.git cim
 cd cim
 scripts/bootstrap.sh        # or: uv sync --all-extras
 uv run cim version

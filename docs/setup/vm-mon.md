@@ -123,7 +123,7 @@ scripts/lab/vm_mon.sh snapshot cim-<commit>
 - `provision-cim.sh` is safe to re-run. It keeps `cim.toml`, the store and the installed skills, and its inventory baselines nothing twice. It does not restart `cim watch` (`enable --now` leaves a running unit alone), hence the restart.
 - Without the card, `provision-cim.sh` stops at `git fetch` ("Could not resolve host") and changes nothing.
 - The card is attached to the running VM only (`--live`). `isolate` removes it from wherever it is: the running VM, the saved definition, or both.
-- Use the branch or commit the demo needs as `CIM_REPO_REF`. Branches are fetched from the org repository.
+- Use the branch or commit the demo needs as `CIM_REPO_REF`. Branches are fetched from `CIM_REPO_URL` (default `https://github.com/fasih-moin/cim.git`; the repository is private, so pass a URL the VM can clone, such as a local mirror).
 
 Done on 2026-12-03 (night): `3fbb4f2` → `main` @ `ca99d1c` (#82: an unreadable store is reported in one line and shown as broken on the dashboard; the verdict counts skills in warning). Isolated again, operator store unchanged (169 records, same tip), snapshot `cim-ca99d1c`; `scripts/lab/check_lab.sh` PASS; `live-hexstrike.sh` PASS 5/5 twice, about 20 s each; the skills beat with `--listener 10.10.10.30:9000 --origin vm-mon` 8/8.
 
