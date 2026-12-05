@@ -82,8 +82,7 @@ def _integrity(cwd: Path, skill_id: str) -> int:
 
 
 async def _five_calls(work: Path) -> None:
-    from mcp.client.session import ClientSession
-    from mcp.client.stdio import StdioServerParameters, stdio_client
+    from mcp import Client, StdioServerParameters, stdio_client
 
     params = StdioServerParameters(
         command=sys.executable,
@@ -101,11 +100,7 @@ async def _five_calls(work: Path) -> None:
         env={**os.environ, "CIM_CONFIG": str(work / "cim.toml")},
     )
     with open(os.devnull, "w", encoding="utf-8") as quiet:
-        async with (
-            stdio_client(params, errlog=quiet) as (read, write),
-            ClientSession(read, write) as s,
-        ):
-            await s.initialize()
+        async with Client(stdio_client(params, errlog=quiet)) as s:
             await s.list_tools()
             for n in range(3):
                 await s.call_tool("shout", {"text": f"hello {n}"})

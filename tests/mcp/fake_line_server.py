@@ -24,6 +24,15 @@ def reply(message: dict[str, object]) -> dict[str, object]:
     method = message.get("method")
     if method == "initialize":
         return {"protocolVersion": "2024-11-05", "serverInfo": {"name": "fake", "version": "1"}}
+    if method == "server/discover":  # MCP 2026-07-28: no initialize, the server names itself here
+        return {
+            "resultType": "complete",
+            "supportedVersions": ["2026-07-28"],
+            "capabilities": {"tools": {"listChanged": False}},
+            "ttlMs": 0,
+            "cacheScope": "private",
+            "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "fake", "version": "2"}},
+        }
     if method == "tools/list":
         return {"tools": TOOLS}
     params = message.get("params")

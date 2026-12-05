@@ -15,12 +15,11 @@ from typing import Any
 
 import anyio
 import pytest
-from mcp.client.stdio import stdio_client
+from mcp import Client, StdioServerParameters
 from mcp.types import TextContent
 
 from cim.common.store import BaselineStore
-from cim.mcp.proxy import Capture, ProxyConfig, allow_call, run_proxy
-from mcp import ClientSession, StdioServerParameters
+from cim.mcp.proxy import Capture, ProxyConfig, SessionCaptured, allow_call, run_proxy
 
 HERE = Path(__file__).resolve().parent
 FAKE = [sys.executable, str(HERE / "fake_line_server.py")]
@@ -44,6 +43,15 @@ HANDSHAKE = [
     _request(1, "initialize", {"protocolVersion": "2024-11-05"}),
     _line({"jsonrpc": "2.0", "method": "notifications/initialized"}),
     _request(2, "tools/list"),
+]
+# MCP 2026-07-28: no initialize; every request names its protocol version in `_meta`.
+MODERN_META = {
+    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+    "io.modelcontextprotocol/clientCapabilities": {},
+}
+DISCOVER = [
+    _request(1, "server/discover", {"_meta": MODERN_META}),
+    _request(2, "tools/list", {"_meta": MODERN_META}),
 ]
 
 
@@ -205,26 +213,84 @@ def test_real_mcp_client_session_through_proxy(tmp_path: Path) -> None:
         env={**os.environ, "CIM_PROXY_SERVER_ID": "sdk"},
     )
 
-    async def session() -> tuple[set[str], str]:
+    async def session() -> tuple[set[str], str, str]:
         with anyio.fail_after(60):
-            async with stdio_client(params) as (read, write):
-                async with ClientSession(read, write) as client:
-                    await client.initialize()
-                    listed = await client.list_tools()
-                    result = await client.call_tool("add", {"a": 2, "b": 3})
+            async with Client(params) as client:  # mode "auto": server/discover first
+                listed = await client.list_tools()
+                result = await client.call_tool("add", {"a": 2, "b": 3})
+                protocol = client.protocol_version
         content = result.content[0]
         assert isinstance(content, TextContent)
-        return {tool.name for tool in listed.tools}, content.text
+        return {tool.name for tool in listed.tools}, content.text, protocol
 
-    names, text = anyio.run(session)
+    names, text, protocol = anyio.run(session)
     assert names == {"add", "shout"}
     assert text == "5"
+    assert protocol == "2026-07-28"
     records = _records(db)
+    sessions = [p for kind, p in records if kind == "artefact" and p.get("record") == "session"]
+    assert [(s["server_name"], s["protocol_version"]) for s in sessions] == [
+        ("cim-proxy-test", "2026-07-28")
+    ]
     calls = [p for kind, p in records if kind == "behaviour"]
     assert [(c["server_id"], c["tool_id"], c["outcome"]) for c in calls] == [("sdk", "add", "ok")]
     assert {
         p["name"] for kind, p in records if kind == "artefact" and isinstance(p.get("name"), str)
     } >= {"add", "shout"}
+
+
+def test_discover_handshake_records_one_session(tmp_path: Path) -> None:
+    db = tmp_path / "store.sqlite"
+    calls = [_call(10 + n, "echo", {"text": f"call {n}", "_meta": MODERN_META}) for n in range(3)]
+    code, proxied = _proxy(db, DISCOVER + calls)
+    direct = subprocess.run(FAKE, input=b"".join(DISCOVER + calls), capture_output=True).stdout
+
+    assert code == 0
+    assert proxied == direct
+    records = _records(db)
+    sessions = [p for kind, p in records if kind == "artefact" and p.get("record") == "session"]
+    assert len(sessions) == 1
+    assert sessions[0]["server_name"] == "fake"
+    assert sessions[0]["server_version"] == "2"
+    assert sessions[0]["protocol_version"] == "2026-07-28"
+    assert len([p for kind, p in records if kind == "behaviour"]) == 3
+    with BaselineStore(db) as store:
+        assert store.verify_chain().ok
+
+
+def test_discover_error_then_initialize_gives_the_initialize_session() -> None:
+    # A legacy server answers server/discover with an error; the client falls back.
+    capture = Capture()
+    discover = _request(1, "server/discover", {"_meta": MODERN_META})
+    assert capture.client_line(discover) == []
+    error = _line({"jsonrpc": "2.0", "id": 1, "error": {"code": -32601, "message": "nope"}})
+    assert capture.server_line(error) == []
+    assert capture.client_line(_request(2, "initialize", {"protocolVersion": "2025-11-25"})) == []
+    reply = {
+        "protocolVersion": "2025-11-25",
+        "serverInfo": {"name": "old", "version": "9"},
+        "capabilities": {"tools": {}},
+    }
+    (event,) = capture.server_line(_line({"jsonrpc": "2.0", "id": 2, "result": reply}))
+    assert isinstance(event, SessionCaptured)
+    assert (event.server_name, event.server_version, event.protocol_version) == (
+        "old",
+        "9",
+        "2025-11-25",
+    )
+
+
+def test_discover_result_without_server_info_is_unknown() -> None:
+    capture = Capture()
+    capture.client_line(_request(1, "server/discover", {}))
+    (event,) = capture.server_line(_line({"jsonrpc": "2.0", "id": 1, "result": {"x": 1}}))
+    assert isinstance(event, SessionCaptured)
+    assert (event.server_name, event.server_version, event.protocol_version) == (
+        "unknown",
+        "unknown",
+        "unknown",
+    )
+    assert event.capabilities == {}
 
 
 def test_config_from_env(tmp_path: Path) -> None:

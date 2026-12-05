@@ -71,7 +71,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from mcp.client.session import ClientSession
+from mcp import Client
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
 HOME = Path.home()
@@ -124,11 +124,7 @@ def records(kind: str) -> list[dict[str, Any]]:
 async def session(client: Path, calls: list[dict[str, str]]) -> tuple[int, list[str]]:
     texts: list[str] = []
     with open(os.devnull, "w") as quiet:
-        async with (
-            stdio_client(params(client), errlog=quiet) as (read, write),
-            ClientSession(read, write) as s,
-        ):
-            await s.initialize()
+        async with Client(stdio_client(params(client), errlog=quiet)) as s:
             tools = (await s.list_tools()).tools
             for args in calls:
                 out = await s.call_tool("nmap_scan", args)
