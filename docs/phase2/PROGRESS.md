@@ -596,3 +596,48 @@ Newest entry last. Each entry: date, milestone, then done / in progress / blocke
 - The attack scenarios live: a poisoned definition, a rug pull, injected and credential-bearing
   results, a crash, a skill edited mid-session, log tampering, and the sandbox's read access.
 - Then `docs/phase2/LIVE_TEST_REPORT.md`.
+
+## 2026-12-07: PRs #16 and #17 merged; 3d complete; 3e, the live test report
+
+**Done**
+- **#16** (`fix(broker): end the facade's session when its client stops it`) squash-merged
+  as `a1b4d1d`, at the owner's request with both gates green. Claude Code stops its MCP
+  servers with SIGINT; the facade now ends its session as `completed`.
+- **#17** (`fix(sandbox): hide user files and the broker socket from servers`) squash-merged
+  as `f43f4da`, at the owner's request with both gates green (1005 tests).
+  - **The finding, from 3d scenario 8:**
+    - a sandboxed server could read `~/.ssh`, the `.env` secrets, Claude Code's credentials
+      and CIM's evidence key;
+    - it could reach the broker socket, so it could have approved itself.
+  - **The fix:**
+    - bwrap now hides the user's home and runtime folder, and shows back only what each
+      server needs (its command's paths, its venv and interpreter, `cwd`, and the new
+      `readable` paths);
+    - the daemon refuses any client inside a CIM scope.
+- **3d is complete.** Eight live scenarios, with real MCP servers (`mcp-server-time`, `-git`,
+  `-fetch` 2026.12.5), two Phase 1 skills and four deliberate attackers. The worker was
+  Claude Code (`claude-sonnet-5-5`) through `cim broker mcp`, with no built-in tools.
+  - **Passed as designed (7):**
+    - a real multi-server task;
+    - tool poisoning;
+    - a rug pull caught between two calls;
+    - hostile results: secrets redacted, an injection withheld;
+    - a crash;
+    - a skill edited after approval;
+    - log tampering (edit, delete and truncation, the last caught only by the anchors).
+  - **Found the F1 gap (1):** the sandbox scenario, now fixed and re-tested live.
+  - **Final run on `main` `f43f4da`:** 6 calls, all answers correct, the session
+    `completed`. `cim log verify`: ok, 469 records, 17 anchors.
+- **3e:** `docs/phase2/LIVE_TEST_REPORT.md`. It gives the set-up, each scenario with its
+  evidence, the two defects and their fixes, five observations, and what was not tested
+  live.
+  - In particular, `cim worker run` is pending API credits: it is built and tested in CI.
+  - The raw evidence stays in `~/cim-live/evidence/`.
+
+**Next (for the owner to decide)**
+- When API credits are available, run `cim worker run` live and add it to the report.
+- Possible follow-ups from the report:
+  - put skills under bwrap too;
+  - start the facade with the usable connections only (O1);
+  - a `cim connections reload` command (O3);
+  - less frequent timed re-checks on a long-running daemon (O4).
