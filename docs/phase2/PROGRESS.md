@@ -271,3 +271,45 @@ Newest entry last. Each entry: date, milestone, then done / in progress / blocke
   - the call path (allow-list, schema validation, pin re-check);
   - content rules, quarantine and approval;
   - auto-anchoring at session end.
+
+## 2026-12-06: PR #8 merged; E2 split, E2a the broker core
+
+**Done**
+- PR #8 (E1, the event log) squash-merged as `da4d3fe`. Both gates were green (836 tests,
+  CI's gitleaks history scan clean), and it was merged at the owner's request.
+- E2 is split: **E2a, the broker core** (this PR) and **E2b, the socket daemon** (next).
+- E2a, design §4:
+  - **`cim.connections.rules`**, content rules `cim-rules/1`:
+    - hidden control, invisible and tag characters; instruction markup and phrases;
+      sensitive paths; cross-tool references; over-long descriptions;
+    - secret patterns and resolved values;
+    - schema walks with depth and node limits;
+    - `visualize` for review.
+  - **`cim.connections.broker`:**
+    - `Broker.running(...)` owns a task group, and each MCP adapter is held open in its own
+      task (anyio scopes must close in the task that opened them; found when two connections
+      were open at once).
+    - **Lifecycle:** first connect → quarantined; review shows the definition with hidden
+      characters spelled out; approve pins the reviewed hash and reconnects, so a change in
+      between is drift. A definition that matches its pin connects.
+    - **Exposure:** model names `mcp__<id>__<tool>` and `skill__<id>__<action>`; allow-lists;
+      unexposable names recorded.
+    - **Calls:** resolve → connected → exposed → JSON-schema argument check → pin re-check
+      (drift quarantines and refuses) → logged request → call → result scan (credentials
+      redacted from the model's text and flagged; other findings withhold and, by policy,
+      quarantine) → logged response → `<tool-output … trust="untrusted">` fence. Fails closed.
+    - **Restart:** replay from the log; anything left open is closed as `broker_stopped`.
+    - **`LocalAdapters`:** production secrets, sandbox, fresh `HOME`s, skills over Phase 1 exec.
+  - `jsonschema` is now a declared dependency (with `types-jsonschema` for mypy).
+  - Events: the `broker_stopped` disconnect reason and `Discovered.unexposed`.
+  - Tests:
+    - 40 new tests, including every refusal, drift (mid-session, between sessions, after
+      review), a poisoned definition, an injected result, a leaked credential, a crash, a
+      timeout and a fault;
+    - a `sys` test of the full production path (sandboxed server, resolved secret, traced
+      skill run). It proves the secret reaches the server, is redacted for the model, and
+      appears in **no** store file.
+
+**Next**
+- E2b `feat(broker): serve the broker on a local socket`: `cim broker serve`, JSON-RPC over
+  a Unix socket (owner-only, peer uid checked), sessions, an event stream, auto-anchoring.
