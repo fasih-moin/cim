@@ -127,3 +127,33 @@ Newest entry last. Each entry: date, milestone, then done / in progress / blocke
 - PR-B `feat(connections): add the connection registry`: `connections.toml` model and
   validation, secrets resolution, the state machine, and state projected from events
   (design §3, §11).
+
+## 2026-12-06: PR #4 merged; PR-B, the connection registry
+
+**Done**
+- PR #4 squash-merged as `790a2ab` (both gates green; merged at the owner's request).
+  Pre-commit now runs the locked ruff with CI's own commands.
+- PR-B (`feat(connections): add the connection registry`), design §3 and §11:
+  - `connections.toml` (`cim.connections.config`): stdio, HTTP and skill connections, with:
+    - `[defaults]` thresholds and per-connection overrides;
+    - stdio sandbox options (`network`, `writable`, `limits`);
+    - tool allow-lists;
+    - paths relative to the file;
+    - https for remote MCP URLs;
+    - transport-owned headers protected;
+    - secret-looking headers and env values must be `${secret:NAME}` references.
+    `cim.toml` gains `[connections] file`, defaulting to the folder `cim.toml` is in.
+  - `cim.connections.secrets`: references resolved from `CIM_SECRET_<NAME>`, then the
+    gitignored `.env`. Values never appear in `repr`/`str` or in errors.
+  - `cim.connections.events`: lifecycle and call-outcome payloads, with closed reason sets.
+  - `cim.connections.registry`: the design §3.3 state machine as a pure `transition()`, and a
+    `Registry` projected from events. The event log is the source of truth, and there is no
+    state file.
+  - 122 new tests; 100% line and branch coverage of `cim.connections`.
+
+**In progress**
+- The PR-B pull request.
+
+**Next**
+- PR-C `feat(mcp): add stdio and HTTP client adapters`: shared scope module, scoped and bwrap
+  launcher, adapters on the SDK `Client`, raw-definition pins, fake servers.

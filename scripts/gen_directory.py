@@ -14,6 +14,10 @@ TOP_FOLDERS = [
     ("src/cim/common/", "[JOINT border] schema [F], store/chain [H], config, scorer [JOINT]"),
     ("src/cim/mcp/", "[H] MCP-side sole territory"),
     ("src/cim/skills/", "[F] Skills-side sole territory"),
+    (
+        "src/cim/connections/",
+        "[F] Phase 2 connections: connections.toml, secrets, broker events, registry",
+    ),
     ("src/cim/dashboard/", "[H leads] review UI"),
     ("src/cim/correlation/", "[H leads] correlation engine (FYP II placeholder)"),
     ("src/cim/scanners/", "mcp/ [H], skills/ [F] (FYP II placeholders)"),
