@@ -46,6 +46,7 @@ from cim.dashboard.page import render_page
 from cim.dashboard.serve import make_server
 from cim.mcp import cli as mcp_cli
 from cim.skills import cli as skills_cli
+from cim.worker import cli as worker_cli
 
 app = typer.Typer(
     name="cim",
@@ -89,6 +90,7 @@ def main() -> None:
 mcp_cli.register(app)
 skills_cli.register(app)
 connections_cli.register(app)
+worker_cli.register(app)
 
 
 def _settings(path: Path | None) -> CimConfig:

@@ -86,6 +86,8 @@ from cim.connections.events import (
     CallRequest,
     CallResponse,
     Connected,
+    ConnectionAdded,
+    ConnectionRemoved,
     ConnectRequested,
     Disconnected,
     DisconnectReason,
@@ -318,6 +320,7 @@ class Broker:
         self._subscribers: list[MemoryObjectSendStream[EventRecord]] = []
         self._sessions: dict[str, _Session] = {}
         self._budgets: dict[tuple[str, str], int] = {}  # (session, connection) -> calls admitted
+        self._announced: dict[str, tuple[str, str]] = {}  # id -> (type, source) last logged
 
     @classmethod
     @asynccontextmanager
@@ -363,6 +366,10 @@ class Broker:
             event = record.event
             if isinstance(event, Discovered):
                 self._seen[(event.connection, event.manifest_hash)] = list(event.tool_hashes)
+            elif isinstance(event, ConnectionAdded):
+                self._announced[event.connection] = (event.type, event.source)
+            elif isinstance(event, ConnectionRemoved):
+                self._announced.pop(event.connection, None)
         for state in list(self.registry):
             if state.status in (Status.CONNECTING, Status.CONNECTED):
                 self._record(
@@ -372,6 +379,41 @@ class Broker:
                         detail="the broker restarted; nothing of this connection was running",
                     )
                 )
+        self._sync()
+
+    def _sync(self) -> dict[str, list[str]]:
+        """Log what `connections.toml` added, changed or removed since the log last saw it.
+
+        A hand edit made while the broker was down is logged when it starts; `reload` logs
+        one made while it runs.
+        """
+        changes: dict[str, list[str]] = {"added": [], "changed": [], "removed": []}
+        for item in self.config.connections:
+            seen = self._announced.get(item.id)
+            if seen != (item.type, item.source):
+                self._record(
+                    ConnectionAdded(connection=item.id, type=item.type, source=item.source)
+                )
+                changes["changed" if seen else "added"].append(item.id)
+                self._announced[item.id] = (item.type, item.source)
+        for cid in sorted(set(self._announced) - set(self.config.ids)):
+            self._record(ConnectionRemoved(connection=cid))
+            del self._announced[cid]
+            changes["removed"].append(cid)
+        return changes
+
+    async def reload(self, config: ConnectionsFile) -> dict[str, list[str]]:
+        """Follow a new `connections.toml`. An open connection whose entry was removed or
+        changed is disconnected first (`manual`), so nothing runs from an entry that is gone."""
+        async with self._lock:
+            for cid in sorted(self._live):
+                if cid not in config.ids:
+                    await self._drop(cid, "manual", "removed from connections.toml")
+                elif config.get(cid) != self.config.get(cid):
+                    await self._drop(cid, "manual", "its entry in connections.toml changed")
+            self.config = config
+            self.registry.reconfigure(config)
+            return self._sync()
 
     async def _enter(self, adapter: McpAdapter, *, watch: bool = True) -> _Holder:
         """Open `adapter` in its own task; raise what opening it raised.

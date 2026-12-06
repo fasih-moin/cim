@@ -197,6 +197,17 @@ class Registry:
             for item in configured.connections
         }
 
+    def reconfigure(self, configured: ConnectionsFile) -> None:
+        """Follow a new `connections.toml`: a new id gets a state; `configured` follows the file."""
+        ids = set(configured.ids)
+        for item in configured.connections:
+            if item.id not in self._states:
+                self._states[item.id] = ConnectionState(
+                    id=item.id, type=item.type, source=item.source
+                )
+        for cid, state in list(self._states.items()):
+            self._states[cid] = replace(state, configured=cid in ids)
+
     @classmethod
     def replay(cls, configured: ConnectionsFile, records: Iterable[EventRecord]) -> Registry:
         """The registry after every event in `records`, in order."""

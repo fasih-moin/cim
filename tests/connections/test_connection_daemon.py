@@ -152,6 +152,7 @@ def test_protocol_errors(tmp_path: Path) -> None:
                     ("tools.call", {"session": "sess-none", "name": "x"}, -32000),
                     ("connections.disconnect", {"id": "fs", "detail": 3}, -32602),
                     ("sessions.start", {"connections": "fs"}, -32602),
+                    ("connections.reload", {}, -32000),  # not started from a file
                 ]:
                     with pytest.raises(BrokerClientError) as caught:
                         await client.request(method, params)

@@ -16,9 +16,11 @@ its clients. It holds every server process and credential, and the clients hold 
 
 Methods:
 - `broker.status`, `broker.stop`
-- `connections.list`, `connections.status {id}`, `connections.connect {id}`,
+- `connections.list`, `connections.status {id}` (with its thresholds),
+  `connections.history {id, limit?}` (its latest events, as stored), `connections.connect {id}`,
   `connections.disconnect {id, detail?}`, `connections.review {id}`,
-  `connections.approve {id, manifest_hash}`
+  `connections.approve {id, manifest_hash}`, `connections.reload` (read `connections.toml`
+  again and log what was added, changed or removed)
 - `sessions.start {connections?, model?, effort?, task?}`,
   `sessions.turn {session, model, stop_reason, input_tokens, output_tokens, cache_read_tokens?,
   tool_calls?}`, `sessions.end {session, outcome?, detail?}`: with `model`, a worker model's
@@ -52,9 +54,9 @@ from anyio.streams.buffered import BufferedByteReceiveStream
 from cim.common.config import CimConfig
 from cim.common.store import BaselineStore
 from cim.connections.broker import Broker, BrokerError, LocalAdapters
-from cim.connections.config import load_connections
+from cim.connections.config import ConnectionsError, ConnectionsFile, load_connections
 from cim.connections.eventlog import EventLog, EventLogError, default_anchors_path, write_anchor
-from cim.connections.events import WorkerEndReason
+from cim.connections.events import WorkerEndReason, connection_of
 from cim.connections.evidence import default_key_path, load_or_create_key
 from cim.connections.registry import ConnectionState
 from cim.connections.secrets import SecretSource
@@ -62,6 +64,7 @@ from cim.connections.secrets import SecretSource
 SOCKET_ENV = "CIM_BROKER_SOCKET"
 MAX_FRAME = 4 * 1024 * 1024
 ANCHOR_INTERVAL_S = 600.0
+MAX_HISTORY = 500
 
 PARSE_ERROR = -32700
 INVALID_REQUEST = -32600
@@ -116,8 +119,10 @@ class Daemon:
         anchors_path: Path,
         socket_path: Path,
         stop: anyio.Event,
+        reload: Callable[[], ConnectionsFile] | None = None,
     ) -> None:
         self.broker = broker
+        self._reload_config = reload
         self.store_path = store_path
         self.anchors_path = anchors_path
         self.socket_path = socket_path
@@ -228,6 +233,8 @@ class Daemon:
             "broker.stop": self._stop,
             "connections.list": self._list,
             "connections.status": self._one,
+            "connections.history": self._history,
+            "connections.reload": self._reload,
             "connections.connect": self._connect,
             "connections.disconnect": self._disconnect,
             "connections.review": self._review,
@@ -264,7 +271,30 @@ class Daemon:
         cid = _text(params, "id")
         if cid not in self.broker.registry:
             raise _RequestError(REFUSED, f"no connection {cid!r}")
-        return state_json(self.broker.state(cid))
+        found = state_json(self.broker.state(cid))
+        configured = cid in self.broker.config.ids
+        found["thresholds"] = self.broker.config.thresholds(cid).model_dump() if configured else {}
+        return found
+
+    async def _history(self, params: dict[str, Any], _started: set[str]) -> list[dict[str, Any]]:
+        cid = _text(params, "id")
+        if cid not in self.broker.registry:
+            raise _RequestError(REFUSED, f"no connection {cid!r}")
+        limit = _count(params, "limit", 20)
+        if not 1 <= limit <= MAX_HISTORY:
+            raise _RequestError(INVALID_PARAMS, f"limit must be 1 to {MAX_HISTORY}")
+        records = await anyio.to_thread.run_sync(self.broker.log.records)
+        mine = [r for r in records if connection_of(r.event) == cid]
+        return [record.model_dump(mode="json") for record in mine[-limit:]]
+
+    async def _reload(self, _params: dict[str, Any], _started: set[str]) -> dict[str, Any]:
+        if self._reload_config is None:
+            raise _RequestError(REFUSED, "this daemon was not started from a connections file")
+        try:
+            config = await anyio.to_thread.run_sync(self._reload_config)
+        except ConnectionsError as exc:
+            raise _RequestError(REFUSED, f"connections.toml not reloaded: {exc}") from None
+        return await self.broker.reload(config)
 
     async def _connect(self, params: dict[str, Any], _started: set[str]) -> dict[str, Any]:
         return state_json(await self.broker.connect(_text(params, "id")))
@@ -397,8 +427,12 @@ async def serve_broker(
     stop: anyio.Event | None = None,
     ready: anyio.Event | None = None,
     anchor_interval_s: float = ANCHOR_INTERVAL_S,
+    reload: Callable[[], ConnectionsFile] | None = None,
 ) -> None:
-    """Serve `broker` on `socket_path` until `stop` is set (or broker.stop is called)."""
+    """Serve `broker` on `socket_path` until `stop` is set (or broker.stop is called).
+
+    `reload` reads the connections file again, for `connections.reload`.
+    """
     stop = stop or anyio.Event()
     await prepare_socket(socket_path)
     listener = await anyio.create_unix_listener(socket_path, mode=0o600)
@@ -408,6 +442,7 @@ async def serve_broker(
         anchors_path=anchors_path,
         socket_path=socket_path,
         stop=stop,
+        reload=reload,
     )
     try:
         async with listener, anyio.create_task_group() as group:
@@ -436,9 +471,14 @@ async def serve(
     stop = stop or anyio.Event()
     path = socket_path or default_socket_path()
     await prepare_socket(path)  # refuse a second daemon before opening anything
-    connections = load_connections(
-        config.connections_path, required=config.connections.file is not None
-    )
+
+    def read_connections() -> ConnectionsFile:
+        return load_connections(
+            config.connections_path, required=config.connections.file is not None
+        )
+
+    connections = read_connections()
+    running: list[Broker] = []  # the broker, once it exists: its config follows reloads
     store_path = config.store_path
     store_path.parent.mkdir(parents=True, exist_ok=True)
     key = load_or_create_key(key_path or default_key_path())
@@ -446,8 +486,9 @@ async def serve(
     adapters = LocalAdapters(store=store_path, source=SecretSource.load(dotenv_path=base / ".env"))
 
     def kind(cid: str) -> Any:
+        current = running[0].config if running else connections
         try:
-            return "skill" if connections.get(cid).type == "skill" else "mcp_server"
+            return "skill" if current.get(cid).type == "skill" else "mcp_server"
         except KeyError:
             return "mcp_server"
 
@@ -465,6 +506,7 @@ async def serve(
             Broker.running(connections, log, adapters) as broker,
             anyio.create_task_group() as group,
         ):
+            running.append(broker)
             if threading.current_thread() is threading.main_thread():
                 group.start_soon(on_signal)  # signal handlers exist only in the main thread
             await serve_broker(
@@ -474,5 +516,6 @@ async def serve(
                 anchors_path=anchors_path or default_anchors_path(),
                 stop=stop,
                 ready=ready,
+                reload=read_connections,
             )
             group.cancel_scope.cancel()
