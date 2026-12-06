@@ -196,6 +196,33 @@ systemd-run --user --scope --quiet --unit=cim-mcp-<id>-<8 hex>
 - Production code has no way to launch an unscoped server. Tests inject a plain launcher
   explicitly (§10).
 
+**Hardened after the 3d live tests (PR-K):**
+- **What the tests found:**
+  - Read-only was still **readable**. From inside the sandbox, a server could read
+    `~/.ssh`, the `.env` secrets, Claude Code's credentials and CIM's own evidence key. A
+    `network = true` server could have sent them out.
+  - The user's runtime folder held the **broker's own socket**. A sandboxed server reached
+    it, as the same user, and could have called `connections.review` then
+    `connections.approve` on itself, undoing its own quarantine.
+- **First line, the sandbox:**
+  - bwrap now mounts an empty `tmpfs` over the user's home and over `$XDG_RUNTIME_DIR`.
+  - It then mounts back, read-only, only what the server needs (`shown_paths`): the absolute
+    paths in its command (for a program in a Python venv, the venv and the interpreter it was
+    made from), its `cwd`, and the connection's new `readable = [...]` paths.
+  - Its fresh `HOME` and `writable` paths are mounted read-write on top.
+  - A server that needs more, such as an `npx` package cache, lists it in `readable`.
+- **Second line, the daemon:**
+  - It reads the client's pid from `SO_PEERCRED`, then `/proc/<pid>/cgroup`.
+  - It refuses any client inside a scope CIM started (`cim-mcp-…`, `cim-skill-…`). This also
+    covers a server run without bwrap, which can see the socket.
+- **Verified:**
+  - sys tests show a planted key and the user's dotfiles hidden, and a socket in the runtime
+    folder unreachable;
+  - an unsandboxed server in a CIM scope is refused by the daemon;
+  - live, Claude Code drove a malicious server with network: every secret was hidden and the
+    socket was missing, while the real `time`, `git` and `fetch` servers and the skills kept
+    working.
+
 ### 4.3 MCP client adapters
 
 - **SDK:** `mcp>=2.3,<3`, `Client` in `mode="auto"` (probes `server/discover`, falls back to
@@ -565,6 +592,7 @@ cim log verify [--store P] [--anchors F] / cim log anchor [--to PATH]
 | **Compromised skill script** | An edited `scripts/count.py` exfiltrates files | Folder pin (any change means quarantine); runs only via the scoped and straced exec path with `env -i`, a temporary `HOME` and a timeout; leaked processes killed; behaviour scored | A same-user process can leave its user scope and read the operator's files (ADR-007). Option C later |
 | **Log tampering** | Editing or deleting events, or rebuilding the store | Chain v2, schema validation, anchors outside the store, `cim log verify` | An attacker with the account can also rewrite the anchor file unless anchors are copied off the machine |
 | **Bypass** | The worker reaching a server directly | No non-broker tools in requests; servers are broker children; credentials only in the broker | Software outside CIM can still start its own servers; the owner's configs must not |
+| **Server reaching the user's secrets or the broker** (found in 3d) | A sandboxed server reads `~/.ssh` or another tool's credentials, or connects to the broker socket and approves itself | bwrap hides the home and runtime folders and shows back only what the server needs (§4.2); the daemon refuses clients inside a CIM scope | Skills still run through the Phase 1 exec path (scope and strace, no bwrap): a skill script can read the user's files, though the daemon refuses it. Paths the owner lists in `readable` are visible to that server |
 
 ## 10. Testing and acceptance
 
