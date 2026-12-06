@@ -1,11 +1,17 @@
-"""Event envelope shared by both collectors and the store (T-02)."""
+"""Event envelope shared by both collectors and the store (T-02).
+
+v1.2 (Phase 2): kind `broker`, the Connections broker's events (`cim.connections.events`).
+A connection's events sit under its `mcp_server` or `skill` artefact, worker-session events
+under the `monitor` artefact named `worker`. The record hash formula is unchanged: the kind
+was always part of it, so older stores still verify.
+"""
 
 from __future__ import annotations
 
 from datetime import datetime
 from typing import Any, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from cim.common.schema.alerts import ALERT_PAYLOADS
 from cim.common.schema.canonical import canonical_json
@@ -21,8 +27,10 @@ from cim.common.schema.skills import (
     SkillBehaviourPayload,
     SkillIntegrityPayload,
 )
+from cim.connections.events import connection_of, parse_event
 
-Kind = Literal["artefact", "integrity", "behaviour", "alert"]
+Kind = Literal["artefact", "integrity", "behaviour", "alert", "broker"]
+WORKER_COMPONENT = "worker"  # the monitor artefact that worker-session events sit under
 
 _SKILL_PAYLOADS: dict[str, type[BaseModel]] = {
     "artefact": SkillArtefactPayload,
@@ -100,7 +108,9 @@ class Event(BaseModel):
     @model_validator(mode="after")
     def _check_payload(self) -> Self:
         canonical_json(self.payload)  # rejects floats and non-JSON types
-        if self.kind == "alert":
+        if self.kind == "broker":
+            self._check_broker()
+        elif self.kind == "alert":
             self._check_alert()
         elif self.artefact.type == "skill" and self.kind in _SKILL_PAYLOADS:
             _SKILL_PAYLOADS[self.kind].model_validate(self.payload)
@@ -131,6 +141,24 @@ class Event(BaseModel):
                 raise ValueError("payload tool_id does not match artefact.tool")
         elif self.kind == "artefact" and self.payload.get("tool_id") is not None:
             raise ValueError("mcp_server artefact payload must not set tool_id")
+
+    def _check_broker(self) -> None:
+        try:
+            event = parse_event(self.payload)
+        except ValidationError as exc:
+            first = exc.errors()[0]
+            where = ".".join(str(part) for part in first["loc"])
+            raise ValueError(f"broker payload: {where}: {first['msg']}") from None
+        owner = connection_of(event)
+        if owner is None:
+            if self.artefact.type != "monitor" or self.artefact.component != WORKER_COMPONENT:
+                raise ValueError(f"a worker event belongs to the monitor {WORKER_COMPONENT!r}")
+            return
+        name = {"mcp_server": self.artefact.server, "skill": self.artefact.skill}.get(
+            self.artefact.type
+        )
+        if name != owner:
+            raise ValueError("a connection event belongs to its connection's artefact")
 
     def _check_alert(self) -> None:
         code = self.payload.get("code")
