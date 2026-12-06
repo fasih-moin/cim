@@ -19,7 +19,10 @@ Methods:
 - `connections.list`, `connections.status {id}`, `connections.connect {id}`,
   `connections.disconnect {id, detail?}`, `connections.review {id}`,
   `connections.approve {id, manifest_hash}`
-- `sessions.start {connections?}`, `sessions.end {session}`
+- `sessions.start {connections?, model?, effort?, task?}`,
+  `sessions.turn {session, model, stop_reason, input_tokens, output_tokens, cache_read_tokens?,
+  tool_calls?}`, `sessions.end {session, outcome?, detail?}`: with `model`, a worker model's
+  session, whose start, turns and end are logged
 - `tools.list`, `tools.call {session, name, arguments?, call_id?}`
 - `log.anchor`
 - `events.subscribe`: after its result, the connection carries only `events.event`
@@ -40,7 +43,7 @@ import threading
 from collections.abc import Callable, Mapping
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import anyio
 from anyio.abc import SocketAttribute, SocketStream
@@ -51,6 +54,7 @@ from cim.common.store import BaselineStore
 from cim.connections.broker import Broker, BrokerError, LocalAdapters
 from cim.connections.config import load_connections
 from cim.connections.eventlog import EventLog, EventLogError, default_anchors_path, write_anchor
+from cim.connections.events import WorkerEndReason
 from cim.connections.evidence import default_key_path, load_or_create_key
 from cim.connections.registry import ConnectionState
 from cim.connections.secrets import SecretSource
@@ -229,6 +233,7 @@ class Daemon:
             "connections.review": self._review,
             "connections.approve": self._approve,
             "sessions.start": self._session_start,
+            "sessions.turn": self._session_turn,
             "sessions.end": self._session_end,
             "tools.list": self._tools,
             "tools.call": self._call,
@@ -281,15 +286,40 @@ class Daemon:
         wanted = params.get("connections", [])
         if not isinstance(wanted, list) or not all(isinstance(c, str) for c in wanted):
             raise _RequestError(INVALID_PARAMS, "connections must be a list of ids")
-        session, states = await self.broker.start_session(wanted)
+        model = _text(params, "model") if "model" in params else None
+        effort = _text(params, "effort") if "effort" in params else "default"
+        task = params.get("task", "")
+        if not isinstance(task, str):
+            raise _RequestError(INVALID_PARAMS, "task must be text")
+        session, states = await self.broker.start_session(
+            wanted, model=model, effort=effort, task=task
+        )
         started.add(session)
         return {"session": session, "connections": {c: state_json(s) for c, s in states.items()}}
+
+    async def _session_turn(self, params: dict[str, Any], _started: set[str]) -> dict[str, Any]:
+        turn = self.broker.record_turn(
+            _text(params, "session"),
+            model=_text(params, "model"),
+            stop_reason=_text(params, "stop_reason"),
+            input_tokens=_count(params, "input_tokens"),
+            output_tokens=_count(params, "output_tokens"),
+            cache_read_tokens=_count(params, "cache_read_tokens", 0),
+            tool_calls=_count(params, "tool_calls", 0),
+        )
+        return {"turn": turn}
 
     async def _session_end(self, params: dict[str, Any], started: set[str]) -> dict[str, Any]:
         session = _text(params, "session")
         if session not in self.broker.sessions:
             raise _RequestError(REFUSED, f"no session {session!r}")
-        await self.broker.end_session(session)
+        outcome = params.get("outcome")
+        if outcome is not None and outcome not in get_args(WorkerEndReason):
+            raise _RequestError(INVALID_PARAMS, f"outcome {outcome!r} is not a session end reason")
+        detail = params.get("detail", "")
+        if not isinstance(detail, str):
+            raise _RequestError(INVALID_PARAMS, "detail must be text")
+        await self.broker.end_session(session, outcome=outcome, detail=detail)
         started.discard(session)
         anchored = await anyio.to_thread.run_sync(self.anchor)
         return {"ended": session, "anchored": anchored}
@@ -324,6 +354,13 @@ async def _send(stream: SocketStream, message: dict[str, Any]) -> None:
 
 def _error(rid: Any, code: int, message: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": message}}
+
+
+def _count(params: dict[str, Any], key: str, default: int | None = None) -> int:
+    value = params.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise _RequestError(INVALID_PARAMS, f"{key} must be a whole number, 0 or more")
+    return value
 
 
 def _text(params: dict[str, Any], key: str) -> str:

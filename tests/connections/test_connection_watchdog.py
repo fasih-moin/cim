@@ -278,7 +278,7 @@ def test_consecutive_errors_end_in_error(tmp_path: Path) -> None:
             assert _status(b) == (Status.CONNECTED, None)
             third = await b.call("mcp__fs__echo", {"text": 7}, session="s")  # bad arguments
             assert third.refused == "invalid_arguments"
-            assert third.text.endswith(NOTE.format(cid="fs", reason="consecutive_errors"))
+            assert third.notice == NOTE.format(cid="fs", reason="consecutive_errors")
             assert _status(b) == (Status.ERROR, "consecutive_errors")
             ended = _last(b, Disconnected)
             assert ended.detail == "3 failed calls in a row"
@@ -315,7 +315,7 @@ def test_a_server_that_dies_mid_call_is_an_error_at_once(tmp_path: Path) -> None
             await b.call("mcp__fs__echo", {"text": "1"}, session="s")
             lost = await b.call("mcp__fs__echo", {"text": "2"}, session="s")
             assert lost.is_error and "connection_lost" in lost.text
-            assert lost.text.endswith(NOTE.format(cid="fs", reason="server_crashed"))
+            assert lost.notice == NOTE.format(cid="fs", reason="server_crashed")
             assert _status(b) == (Status.ERROR, "server_crashed")
             assert b.state("fs").consecutive_errors < 3  # no waiting for the error threshold
 
@@ -347,7 +347,7 @@ def test_a_server_that_exited_is_found_by_the_pre_call_check(tmp_path: Path) -> 
             await _until(lambda: b._live["fs"].gone)  # exited; no watchdog pass has run
             after = await b.call("mcp__fs__echo", {"text": "again"}, session="s")
             assert after.refused == "not_connected"
-            assert after.text.endswith(NOTE.format(cid="fs", reason="server_crashed"))
+            assert after.notice == NOTE.format(cid="fs", reason="server_crashed")
             assert _status(b) == (Status.ERROR, "server_crashed")
             assert "pre_call re-check" in _last(b, Disconnected).detail
 
@@ -419,7 +419,7 @@ def test_an_http_server_that_goes_away_is_unreachable(
             proc.wait(timeout=10)
             after = await b.call("mcp__web__add", {"a": 1, "b": 1}, session="s")
             assert after.is_error
-            assert after.text.endswith(NOTE.format(cid="web", reason="server_unreachable"))
+            assert after.notice == NOTE.format(cid="web", reason="server_unreachable")
             assert _status(b, "web") == (Status.ERROR, "server_unreachable")
 
     _run(body)
@@ -440,7 +440,7 @@ def test_the_call_rate_is_limited_in_a_sliding_minute(tmp_path: Path) -> None:
             assert not (await b.call("mcp__fs__echo", {"text": "x"}, session="s")).is_error
             fifth = await b.call("mcp__fs__echo", {"text": "x"}, session="s")
             assert fifth.refused == "rate_limit"
-            assert fifth.text.endswith(NOTE.format(cid="fs", reason="rate_limit"))
+            assert fifth.notice == NOTE.format(cid="fs", reason="rate_limit")
             violation = _last(b, PolicyViolation)
             assert (violation.rule, violation.action) == ("rate_limit", "disconnected")
             assert _status(b) == (Status.DISCONNECTED, "rate_limit")
