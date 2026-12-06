@@ -15,6 +15,7 @@ dependencies = [
     "watchfiles>=1.0.0,<2",
     "psutil>=6.1.0,<7",
     "pyyaml>=6,<7",
+    "jsonschema>=4.20,<5",
 ]
 
 [project.optional-dependencies]
@@ -25,6 +26,7 @@ dev = [
     "mypy>=1.14.0,<2",
     "pre-commit>=4.0.0,<5",
     "types-pyyaml>=6,<7",
+    "types-jsonschema>=4.20,<5",
 ]
 
 [project.scripts]
