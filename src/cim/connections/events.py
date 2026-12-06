@@ -44,6 +44,7 @@ DisconnectReason = Literal[
     "tool_not_allowed",
     "worker_session_ended",
     "worker_lost",
+    "broker_stopped",  # the broker shut down, or restarted and found it half-open
 ]
 # A disconnect for one of these leaves the connection in `error`, not `disconnected` (§3.3).
 ERROR_REASONS: frozenset[str] = frozenset(
@@ -162,6 +163,7 @@ class Discovered(_Event):
     tool_hashes: list[ToolHash] = Field(default_factory=list)
     manifest_hash: str = Field(pattern=SHA256)
     findings: list[str] = Field(default_factory=list)
+    unexposed: list[str] = Field(default_factory=list)  # tools the model cannot get, and why
 
 
 class Connected(_Event):
