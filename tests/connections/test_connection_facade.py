@@ -6,6 +6,7 @@ MCP client launches `cim broker mcp` as a subprocess, as Claude Code would.
 
 from __future__ import annotations
 
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -154,3 +155,41 @@ def test_without_a_daemon_it_says_so_on_stderr(tmp_path: Path) -> None:
     assert done.returncode == 1
     assert done.stdout == ""  # stdout is for MCP frames only
     assert "broker mcp: no broker daemon" in done.stderr
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+def test_a_client_that_stops_the_facade_with_a_signal_still_ends_the_session(
+    tmp_path: Path, signum: int
+) -> None:
+    """Claude Code stops its MCP servers with SIGINT as it exits: a normal end, not a loss."""
+    outcome = "completed"
+
+    async def body() -> None:
+        async with running(tmp_path) as s:
+            await _approve(s)
+            argv = [sys.executable, "-m", "cim", "broker", "mcp", "--socket", str(s.sock)]
+            process = await anyio.open_process(
+                [*argv, "--connections", "fs", "--agent", "signal-test"],
+                stdin=subprocess.PIPE,  # held open: the client is still there
+            )
+            try:
+                with anyio.fail_after(30):
+                    while not s.events(WorkerSessionStarted):
+                        await anyio.sleep(0.05)
+                await anyio.sleep(0.5)  # serving on stdio by now
+                process.send_signal(signum)
+                with anyio.fail_after(30):
+                    await process.wait()
+                    while not s.events(WorkerSessionEnded):
+                        await anyio.sleep(0.05)
+            finally:
+                if process.returncode is None:
+                    process.kill()
+                await process.aclose()
+            ended = s.events(WorkerSessionEnded)[-1]
+            assert ended.reason == outcome, ended
+            assert signal.Signals(signum).name in ended.detail
+            closed = [e for e in s.events(Disconnected) if e.connection == "fs"][-1]
+            assert closed.reason == "worker_session_ended"  # not worker_lost
+
+    _run(body)
