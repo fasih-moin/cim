@@ -4,6 +4,9 @@
   store.
 - `cim broker serve | status | stop`: run the broker daemon in the foreground, ask it how it
   is, stop it.
+- `cim broker mcp`: serve the broker's tools to an MCP client over stdio
+  (`cim.connections.facade`), so Claude Code or another client reaches servers only through
+  CIM.
 - `cim connections ...`: the owner's view of the connections (design §7). Everything but
   `add` and `remove` asks the running daemon. Those two edit `connections.toml`
   (`cim.connections.editing`) and then ask the daemon to reload it, which logs the change.
@@ -27,6 +30,7 @@ from cim.connections.daemon import DaemonError, default_socket_path, serve
 from cim.connections.editing import EditError, add_connection, remove_connection
 from cim.connections.eventlog import EventLogError, default_anchors_path, verify_log, write_anchor
 from cim.connections.evidence import EvidenceKeyError
+from cim.connections.facade import FacadeError, run_facade
 
 log_app = typer.Typer(
     name="log",
@@ -572,6 +576,35 @@ def connections_remove(
         raise typer.Exit(code=2) from None
     typer.echo(f"connections remove: {connection} removed from {path} (kept as {backup.name})")
     _reload(socket, "remove")
+
+
+@broker_app.command("mcp")
+def broker_mcp(
+    connections: Annotated[
+        str,
+        typer.Option(
+            "--connections", help="Comma-separated ids to connect and offer (default: all exposed)"
+        ),
+    ] = "",
+    agent: Annotated[
+        str, typer.Option("--agent", help="The client's name in the log (worker.session_started)")
+    ] = "mcp-client",
+    socket: SocketOption = None,
+) -> None:
+    """Serve the broker's tools to one MCP client on stdin/stdout (for example Claude Code).
+
+    Add it to a client as a stdio server: `claude mcp add cim -- cim broker mcp`. Needs a
+    running `cim broker serve`. Messages go to stderr; stdout carries MCP only.
+    """
+    path = _socket(socket, "mcp")
+    wanted = [c.strip() for c in connections.split(",") if c.strip()]
+    try:
+        anyio.run(lambda: run_facade(path, connections=wanted, agent=agent or "mcp-client"))
+    except FacadeError as exc:
+        typer.echo(f"broker mcp: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+    except KeyboardInterrupt:
+        pass
 
 
 def register(app: typer.Typer) -> None:
