@@ -17,17 +17,29 @@ at system level from a root-owned launcher, which a same-user process cannot lea
 
 from __future__ import annotations
 
-import functools
-import os
-import re
 import subprocess
 import tempfile
 import time
-import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
+from cim.common.scope import (
+    CGROUP_ROOT,
+    MAX_NAME_CHARS,
+    POLL_INTERVAL_S,
+    SETTLE_TIMEOUT_S,
+    Member,
+    ScopeError,
+    cgroup_path_from_proc,
+    new_invocation_id,
+    own_scope,
+    scope_available,
+    unit_name,
+)
+from cim.common.scope import kill_scope as _kill_scope
+from cim.common.scope import read_members as _read_members
+from cim.common.scope import wait_empty as _wait_empty
 from cim.skills.runner import (
     TIMEOUT_RETURNCODE,
     RunResult,
@@ -39,23 +51,33 @@ from cim.skills.runner import (
     with_timeout_note,
 )
 
-CGROUP_ROOT = Path("/sys/fs/cgroup")
-POLL_INTERVAL_S = 0.02
 SCOPE_START_TIMEOUT_S = 10.0
-SETTLE_TIMEOUT_S = 2.0
-MAX_SKILL_ID_CHARS = 100  # a unit name is limited to 255 characters
+MAX_SKILL_ID_CHARS = MAX_NAME_CHARS
 COMM_MAX = 15  # the kernel truncates /proc/<pid>/comm to this length
 
-_UNSAFE = re.compile(r"[^A-Za-z0-9_.-]")
+__all__ = [
+    "CGROUP_ROOT",
+    "COMM_MAX",
+    "MAX_SKILL_ID_CHARS",
+    "POLL_INTERVAL_S",
+    "SCOPE_START_TIMEOUT_S",
+    "SETTLE_TIMEOUT_S",
+    "Member",
+    "ScopeError",
+    "ScopedRunResult",
+    "Tracer",
+    "cgroup_path_from_proc",
+    "new_invocation_id",
+    "run_script_scoped",
+    "scope_available",
+    "scope_unit_name",
+]
+
 _GATE_POLL_S = 0.002
 # Wait for one line on stdin, then become the helper. EOF without a line means "do not run".
 _GATE = 'IFS= read -r _ && exec "$@" </dev/null'
 # What the helper's PID is called while it is still being launched (systemd-run, env, gate).
 _LAUNCH_COMMS = frozenset({"systemd-run", "env", "sh"})
-
-
-class ScopeError(RuntimeError):
-    """systemd did not create the scope. The helper never ran."""
 
 
 class Tracer(Protocol):
@@ -75,14 +97,6 @@ class Tracer(Protocol):
 
 
 @dataclass(frozen=True)
-class Member:
-    """One process observed inside an invocation's cgroup."""
-
-    pid: int
-    comm: str
-
-
-@dataclass(frozen=True)
 class ScopedRunResult:
     """A helper run plus what its cgroup contained."""
 
@@ -97,63 +111,16 @@ class ScopedRunResult:
     leaked: tuple[Member, ...]  # outlived the main script (then killed); empty after a timeout
 
 
-@functools.cache
-def scope_available() -> bool:
-    """True if this session can create transient user scopes (needs a user systemd session)."""
-    try:
-        proc = subprocess.run(
-            ["systemd-run", "--user", "--scope", "--quiet", "true"],
-            capture_output=True,
-            timeout=10,
-            check=False,
-        )
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        return False
-    return proc.returncode == 0
-
-
-def new_invocation_id() -> str:
-    return f"inv-{uuid.uuid4().hex[:12]}"
-
-
 def scope_unit_name(skill_id: str, invocation_id: str) -> str:
     """systemd-safe unit name (without the .scope suffix) for one invocation."""
-    safe_skill = _UNSAFE.sub("_", skill_id)[:MAX_SKILL_ID_CHARS]
-    return f"cim-skill-{safe_skill}-{_UNSAFE.sub('_', invocation_id)}"
-
-
-def cgroup_path_from_proc(text: str) -> Path | None:
-    """Extract the cgroup v2 path from /proc/<pid>/cgroup content ('0::/some/path')."""
-    for line in text.splitlines():
-        hierarchy, _, rest = line.partition(":")
-        if hierarchy == "0":
-            _, _, path = rest.partition(":")
-            return CGROUP_ROOT / path.lstrip("/")
-    return None
-
-
-def _read_proc(path: Path) -> str | None:
-    """Read a /proc or cgroup file. A helper controls some of these bytes (its comm, the
-    names of cgroups it creates), so nothing here may raise on what it finds."""
-    try:
-        return path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
-
-
-def _own_scope(pid: int, unit: str) -> Path | None:
-    text = _read_proc(Path(f"/proc/{pid}/cgroup"))
-    path = cgroup_path_from_proc(text) if text is not None else None
-    if path is not None and path.name == f"{unit}.scope":
-        return path
-    return None
+    return unit_name("skill", skill_id, invocation_id)
 
 
 def _await_scope(proc: subprocess.Popen[bytes], unit: str) -> Path | None:
     """The scope's cgroup once systemd has moved the gated process into it."""
     deadline = time.monotonic() + SCOPE_START_TIMEOUT_S
     while time.monotonic() < deadline:
-        cgroup = _own_scope(proc.pid, unit)
+        cgroup = own_scope(proc.pid, unit)
         if cgroup is not None or proc.poll() is not None:
             return cgroup
         time.sleep(_GATE_POLL_S)
@@ -167,49 +134,6 @@ def _open_gate(proc: subprocess.Popen[bytes]) -> None:
         proc.stdin.close()
     except OSError:
         pass  # the gate process is already gone; wait() reports how it ended
-
-
-def _read_members(cgroup: Path) -> list[Member]:
-    """Processes in the cgroup and in every sub-cgroup created beneath it."""
-    members: list[Member] = []
-    for directory, _dirs, _files in os.walk(cgroup):
-        procs = _read_proc(Path(directory, "cgroup.procs"))
-        for token in (procs or "").split():
-            if not token.isdigit():
-                continue
-            comm = _read_proc(Path(f"/proc/{token}/comm"))
-            if comm is not None:
-                members.append(Member(int(token), comm.strip()))
-    return members
-
-
-def _kill_scope(cgroup: Path, unit: str) -> None:
-    """SIGKILL everything in the scope, sub-cgroups included."""
-    try:
-        (cgroup / "cgroup.kill").write_text("1")
-        return
-    except OSError:
-        if not cgroup.exists():
-            return  # nothing left to kill
-    try:  # kernel older than 5.14 has no cgroup.kill
-        subprocess.run(
-            ["systemctl", "--user", "kill", "--signal=KILL", f"{unit}.scope"],
-            capture_output=True,
-            timeout=10,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        pass
-
-
-def _wait_empty(cgroup: Path) -> None:
-    """Wait until killed members are really gone; the kernel reaps them asynchronously."""
-    deadline = time.monotonic() + SETTLE_TIMEOUT_S
-    while time.monotonic() < deadline:
-        events = _read_proc(cgroup / "cgroup.events")
-        if events is None or "populated 0" in events:
-            return
-        time.sleep(POLL_INTERVAL_S)
 
 
 def run_script_scoped(
