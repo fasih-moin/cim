@@ -4,22 +4,27 @@
   store.
 - `cim broker serve | status | stop`: run the broker daemon in the foreground, ask it how it
   is, stop it.
+- `cim connections ...`: the owner's view of the connections (design §7). Everything but
+  `add` and `remove` asks the running daemon. Those two edit `connections.toml`
+  (`cim.connections.editing`) and then ask the daemon to reload it, which logs the change.
 
-The connections and worker commands join this module in later PRs.
+Exit codes: 0 done; 1 the daemon refused, or none is running; 2 a usage or file problem.
 """
 
 from __future__ import annotations
 
+import shlex
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import anyio
 import typer
 
 from cim.common.config import ConfigError, load_config
-from cim.connections.client import BrokerClient, BrokerClientError
+from cim.connections.client import BrokerClient, BrokerClientError, events
 from cim.connections.config import ConnectionsError
 from cim.connections.daemon import DaemonError, default_socket_path, serve
+from cim.connections.editing import EditError, add_connection, remove_connection
 from cim.connections.eventlog import EventLogError, default_anchors_path, verify_log, write_anchor
 from cim.connections.evidence import EvidenceKeyError
 
@@ -223,7 +228,354 @@ def broker_stop(socket: SocketOption = None) -> None:
     typer.echo("broker: stopping")
 
 
+# ----------------------------------------------------------------------------- connections
+
+connections_app = typer.Typer(
+    name="connections",
+    help="The MCP servers and skills a worker reaches through the broker: see, add, connect, "
+    "review, approve, watch.",
+    no_args_is_help=True,
+)
+
+COLOURS = {
+    "connection.connected": "green",
+    "connection.approved": "green",
+    "connection.quarantined": "red",
+    "policy.violation": "red",
+    "call.refused": "red",
+    "call.error": "red",
+    "connection.disconnected": "yellow",
+    "connection.process_exited": "yellow",
+    "worker.session_ended": "cyan",
+}
+SHOWN = (
+    "reason",
+    "by",
+    "trigger",
+    "ok",
+    "tool",
+    "call_id",
+    "is_error",
+    "withheld",
+    "duration_ms",
+    "rule",
+    "action",
+    "manifest_hash",
+    "turn",
+    "model",
+    "stop_reason",
+    "timeout",
+    "detail",
+)
+
+
+async def _request(path: Path, method: str, params: dict[str, Any] | None = None) -> Any:
+    async with BrokerClient.connect(path) as client:
+        return await client.request(method, params)
+
+
+def _daemon(
+    socket: Path | None, command: str, method: str, params: dict[str, Any] | None = None
+) -> Any:
+    """Ask the daemon; on a refusal or no daemon, say so and exit 1."""
+    path = _socket(socket, command)
+    try:
+        return anyio.run(_request, path, method, params)
+    except BrokerClientError as exc:
+        typer.echo(f"connections {command}: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+
+
+def describe(item: dict[str, Any]) -> str:
+    """One event as one line: time, event, who, then its telling fields."""
+    event = dict(item.get("event") or {})
+    kind = str(event.get("event", "?"))
+    who = str(event.get("connection") or event.get("session") or "-")
+    parts = []
+    for key in SHOWN:
+        value = event.get(key)
+        if value is None or value == "" or value == []:
+            continue
+        if key == "manifest_hash":
+            value = str(value)[:12]
+        text = str(value)
+        parts.append(f"{key}={text[:80] + '...' if len(text) > 80 else text}")
+    when = str(item.get("ts", ""))[11:]
+    return f"{when}  {kind:<30} {who:<16} {' '.join(parts)}".rstrip()
+
+
+def _short(value: object, size: int = 12) -> str:
+    return str(value)[:size] if value else "-"
+
+
+@connections_app.command("list")
+def connections_list(socket: SocketOption = None) -> None:
+    """Every connection: status, why, counters, last activity and pin."""
+    found = _daemon(socket, "list", "connections.list")
+    if not found:
+        typer.echo("no connections (add one with `cim connections add`)")
+        return
+    typer.echo(
+        f"{'ID':<16} {'TYPE':<10} {'STATUS':<12} {'REASON':<24} {'CALLS':>5} {'ERRS':>5}  "
+        f"{'LAST ACTIVITY':<20} PIN"
+    )
+    for state in found:
+        typer.echo(
+            f"{state['id']:<16} {state['type']:<10} {state['status']:<12} "
+            f"{_short(state.get('status_reason'), 24):<24} {state['calls']:>5} "
+            f"{state['errors']:>5}  {_short(state.get('last_activity'), 20):<20} "
+            f"{_short(state.get('pinned_manifest_hash'))}"
+        )
+
+
+@connections_app.command("status")
+def connections_status(
+    connection: Annotated[str, typer.Argument(help="Connection id")],
+    recent: Annotated[int, typer.Option("--events", min=1, max=500, help="Recent events")] = 10,
+    socket: SocketOption = None,
+) -> None:
+    """One connection: its state, thresholds, pin, latest findings and recent events."""
+    state = _daemon(socket, "status", "connections.status", {"id": connection})
+    history = _daemon(socket, "status", "connections.history", {"id": connection, "limit": recent})
+    typer.echo(f"{state['id']} ({state['type']}): {state['status']}")
+    for key in ("status_reason", "source", "connected_at", "last_activity", "session"):
+        if state.get(key):
+            typer.echo(f"  {key.replace('_', ' ')}: {state[key]}")
+    typer.echo(
+        f"  calls: {state['calls']} (errors {state['errors']}, refused {state['refused']}, "
+        f"{state['consecutive_errors']} in a row); lifetime {state['total_calls']} calls, "
+        f"{state['total_errors']} errors"
+    )
+    typer.echo(f"  pin: {state.get('pinned_manifest_hash') or 'none (not approved yet)'}")
+    if state.get("approved_at"):
+        typer.echo(f"  approved at: {state['approved_at']}")
+    if state.get("thresholds"):
+        limits = ", ".join(f"{k}={v}" for k, v in state["thresholds"].items())
+        typer.echo(f"  thresholds: {limits}")
+    discovered = [h for h in history if h["event"]["event"] == "connection.discovered"]
+    if discovered:
+        findings = discovered[-1]["event"].get("findings") or []
+        typer.echo(f"  findings at the last read: {len(findings)}")
+        for finding in findings[:20]:
+            typer.echo(f"    {finding}")
+    typer.echo(f"  recent events ({len(history)}):")
+    for item in history:
+        typer.echo(f"    {describe(item)}")
+
+
+@connections_app.command("connect")
+def connections_connect(
+    connection: Annotated[str, typer.Argument(help="Connection id")], socket: SocketOption = None
+) -> None:
+    """Open a connection. A first connect, or a changed definition, ends in quarantine."""
+    state = _daemon(socket, "connect", "connections.connect", {"id": connection})
+    reason = f" ({state['status_reason']})" if state.get("status_reason") else ""
+    typer.echo(f"{connection}: {state['status']}{reason}")
+    if state["status"] == "quarantined":
+        typer.echo(f"review it: cim connections review {connection}")
+
+
+@connections_app.command("disconnect")
+def connections_disconnect(
+    connection: Annotated[str, typer.Argument(help="Connection id")],
+    reason: Annotated[str, typer.Option("--reason", help="Why, for the log")] = "",
+    socket: SocketOption = None,
+) -> None:
+    """Close a connection (logged as `manual`, with your reason)."""
+    state = _daemon(
+        socket, "disconnect", "connections.disconnect", {"id": connection, "detail": reason}
+    )
+    typer.echo(f"{connection}: {state['status']}")
+
+
+@connections_app.command("review")
+def connections_review(
+    connection: Annotated[str, typer.Argument(help="Connection id")], socket: SocketOption = None
+) -> None:
+    """Read the definition now and show it, hidden characters spelled out, before approving."""
+    found = _daemon(socket, "review", "connections.review", {"id": connection})
+    typer.echo(found["text"].rstrip())
+    typer.echo("")
+    typer.echo(f"pinned:   {found.get('pinned_hash') or 'none'}")
+    typer.echo(f"manifest: {found['manifest_hash']}")
+    for line in found.get("diff") or []:
+        typer.echo(f"  diff: {line}")
+    findings = found.get("findings") or []
+    typer.echo(f"findings: {len(findings)}")
+    for finding in findings:
+        typer.echo(f"  {finding}")
+    typer.echo(
+        f"approve exactly this definition with: "
+        f"cim connections approve {connection} --manifest {found['manifest_hash']}"
+    )
+
+
+@connections_app.command("approve")
+def connections_approve(
+    connection: Annotated[str, typer.Argument(help="Connection id")],
+    manifest: Annotated[
+        str, typer.Option("--manifest", help="The full manifest hash that review showed")
+    ],
+    socket: SocketOption = None,
+) -> None:
+    """Pin the reviewed definition and connect. A definition that changed since is quarantined."""
+    state = _daemon(
+        socket, "approve", "connections.approve", {"id": connection, "manifest_hash": manifest}
+    )
+    reason = f" ({state['status_reason']})" if state.get("status_reason") else ""
+    typer.echo(f"{connection}: {state['status']}{reason}")
+
+
+@connections_app.command("watch")
+def connections_watch(
+    count: Annotated[
+        int | None, typer.Option("--count", min=1, help="Stop after this many events")
+    ] = None,
+    socket: SocketOption = None,
+) -> None:
+    """Every broker event as it is recorded, one line each, until Ctrl-C."""
+    path = _socket(socket, "watch")
+
+    async def run() -> None:
+        seen = 0
+        async for item in events(path):
+            kind = str((item.get("event") or {}).get("event", ""))
+            typer.echo(typer.style(describe(item), fg=COLOURS.get(kind)))
+            seen += 1
+            if count is not None and seen >= count:
+                return
+
+    try:
+        anyio.run(run)
+    except BrokerClientError as exc:
+        typer.echo(f"connections watch: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+    except KeyboardInterrupt:
+        pass
+
+
+def _pairs(values: list[str], option: str) -> dict[str, str]:
+    found: dict[str, str] = {}
+    for value in values:
+        name, sep, text = value.partition("=")
+        if not sep or not name:
+            typer.echo(f"connections add: {option} takes NAME=VALUE, not {value!r}", err=True)
+            raise typer.Exit(code=2)
+        found[name] = text
+    return found
+
+
+def _connections_file(config_path: Path | None, command: str) -> Path:
+    try:
+        return load_config(config_path).connections_path
+    except ConfigError as exc:
+        typer.echo(f"connections {command}: {exc}", err=True)
+        raise typer.Exit(code=2) from None
+
+
+def _reload(socket: Path | None, command: str) -> None:
+    """Ask a running daemon to reload; without one, the change is logged at its next start."""
+    try:
+        path = socket or default_socket_path()
+        changes = anyio.run(_request, path, "connections.reload", None)
+    except (DaemonError, BrokerClientError) as exc:
+        typer.echo(
+            f"connections {command}: no daemon reloaded it ({exc}); "
+            "the daemon logs the change when it next starts"
+        )
+        return
+    done = "; ".join(f"{k} {', '.join(v)}" for k, v in changes.items() if v) or "nothing new"
+    typer.echo(f"connections {command}: the daemon reloaded the file and logged: {done}")
+
+
+@connections_app.command("add")
+def connections_add(
+    connection: Annotated[str, typer.Argument(help="New connection id ([a-z][a-z0-9-]*)")],
+    kind: Annotated[
+        str, typer.Option("--type", help="mcp-stdio, mcp-http or skill", show_default=False)
+    ],
+    command: Annotated[
+        str | None, typer.Option("--command", help="mcp-stdio: the server command line")
+    ] = None,
+    url: Annotated[str | None, typer.Option("--url", help="mcp-http: the endpoint")] = None,
+    skill_path: Annotated[Path | None, typer.Option("--path", help="skill: its folder")] = None,
+    cwd: Annotated[str | None, typer.Option("--cwd", help="mcp-stdio: working folder")] = None,
+    env: Annotated[
+        list[str] | None,
+        typer.Option("--env", help="mcp-stdio: NAME=VALUE; a secret as ${secret:NAME}"),
+    ] = None,
+    header: Annotated[
+        list[str] | None,
+        typer.Option("--header", help="mcp-http: NAME=VALUE; a secret as ${secret:NAME}"),
+    ] = None,
+    network: Annotated[
+        bool, typer.Option("--network", help="mcp-stdio: let the server use the network")
+    ] = False,
+    writable: Annotated[
+        list[str] | None, typer.Option("--writable", help="mcp-stdio: a folder it may write")
+    ] = None,
+    tool: Annotated[
+        list[str] | None, typer.Option("--tool", help="Allow only these tools (repeat)")
+    ] = None,
+    config_path: ConfigOption = None,
+    socket: SocketOption = None,
+) -> None:
+    """Add a connection to connections.toml (validated, the old file kept as a backup).
+
+    A new connection exposes nothing until you connect, review and approve it.
+    """
+    entry: dict[str, Any] = {"id": connection, "type": kind}
+    if command is not None:
+        entry["command"] = shlex.split(command)
+    if url is not None:
+        entry["url"] = url
+    if skill_path is not None:
+        entry["path"] = str(skill_path)
+    if cwd is not None:
+        entry["cwd"] = cwd
+    if env:
+        entry["env"] = _pairs(env, "--env")
+    if header:
+        entry["headers"] = _pairs(header, "--header")
+    if network:
+        entry["network"] = True
+    if writable:
+        entry["writable"] = list(writable)
+    if tool:
+        entry["tools"] = list(tool)
+    path = _connections_file(config_path, "add")
+    try:
+        backup = add_connection(path, entry)
+    except EditError as exc:
+        typer.echo(f"connections add: {exc}", err=True)
+        raise typer.Exit(code=2) from None
+    kept = f" (the old file is kept as {backup.name})" if backup else ""
+    typer.echo(f"connections add: {connection} added to {path}{kept}")
+    _reload(socket, "add")
+
+
+@connections_app.command("remove")
+def connections_remove(
+    connection: Annotated[str, typer.Argument(help="Connection id")],
+    config_path: ConfigOption = None,
+    socket: SocketOption = None,
+) -> None:
+    """Remove a connection from connections.toml (the old file kept as a backup).
+
+    A running daemon disconnects it first. Its history stays in the log.
+    """
+    path = _connections_file(config_path, "remove")
+    try:
+        backup = remove_connection(path, connection)
+    except EditError as exc:
+        typer.echo(f"connections remove: {exc}", err=True)
+        raise typer.Exit(code=2) from None
+    typer.echo(f"connections remove: {connection} removed from {path} (kept as {backup.name})")
+    _reload(socket, "remove")
+
+
 def register(app: typer.Typer) -> None:
     """Add the Phase 2 commands to the shared `cim` app."""
     app.add_typer(log_app, name="log")
     app.add_typer(broker_app, name="broker")
+    app.add_typer(connections_app, name="connections")
