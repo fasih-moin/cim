@@ -619,7 +619,19 @@ log → auto-disconnect → worker loop → CLI/UI), with the approved SDK move 
 
 **Follow-ups, not in this plan:**
 - The broker as an MCP server over stdio, so Claude Code or Cursor can use CIM as their only
-  MCP server (the #77 facade).
+  MCP server (the #77 facade). **Built in PR-J as `cim broker mcp`** (`cim.connections.facade`):
+  - **Start:** the facade opens one broker session for the client (`worker.session_started`,
+    the client named by `--agent`, `effort = "external"`). It refuses to start if a named
+    connection is not `connected`. It lists the tools once (D10).
+  - **Calls:** `tools/list` is exactly the broker's exposed tools; each `tools/call` is one
+    broker `tools.call` in that session (call id `mcp-<hex>`), with CIM's notice as a separate
+    text block.
+  - **End:** the session ends `completed` when the client disconnects, and `worker_lost` if
+    the facade dies.
+  - **No model turns are logged:** the client's model runs outside CIM, so only its calls are
+    visible. Every call goes through the same checks and log as `cim worker run`'s.
+  - **Use:** `claude mcp add cim -- cim broker mcp --connections time,git --agent claude-code`,
+    with `cim broker serve` running.
 - ADR-007 option C.
 - An OAuth helper for remote servers.
 

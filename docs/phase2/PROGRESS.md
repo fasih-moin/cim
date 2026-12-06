@@ -523,3 +523,38 @@ Newest entry last. Each entry: date, milestone, then done / in progress / blocke
   for the worker credentials (`ant auth login`, or `ANTHROPIC_API_KEY` in the gitignored
   `.env`).
 - 3e, `docs/phase2/LIVE_TEST_REPORT.md`.
+
+## 2026-12-07: PR #14 merged (3c complete); PR-J, `cim broker mcp`
+
+**Done**
+- PR #14 (PR-I, the Connections page) squash-merged as `cbe4ce3` at the owner's request, with
+  both gates green (986 tests). **3c is complete: PRs A to I are all on `main`.**
+- **Why PR-J:**
+  - The owner has no API credits right now, so `cim worker run` (Claude Sonnet 5.5 through the
+    Claude API) cannot run live yet. Claude Code's subscription cannot be used as API
+    credentials.
+  - Instead, the owner approved building the design's planned follow-up, the #77 facade: CIM
+    as an MCP server, so Claude Code itself becomes the worker CIM monitors.
+  - This lets 3d run live at no API cost.
+- **PR-J, `cim broker mcp`** (`cim.connections.facade`):
+  - one broker session per MCP client, refused if a named connection is not approved;
+  - `tools/list` is exactly the broker's tools;
+  - each `tools/call` is a broker call, with every check, log entry and auto-disconnect;
+  - CIM's notices come back as a separate text block;
+  - the session ends when the client disconnects.
+  - stdout carries MCP frames only.
+- **Tests:**
+  - the SDK's own `Client` in process: the exact tool set, a call logged under the session, a
+    refused tool disconnecting with its notice, the session's start and end;
+  - real stdio, with CIM's own MCP client launching `cim broker mcp` as Claude Code would;
+  - a connection that is not approved;
+  - a daemon that is gone;
+  - no daemon at start (exit 1, a message on stderr, nothing on stdout).
+
+**Next**
+- 3d, live: real Python reference MCP servers (`mcp-server-time`, `mcp-server-git`,
+  `mcp-server-fetch`) and the Phase 1 skills, with Claude Code as the worker through
+  `cim broker mcp`.
+  - Registering it with Claude Code changes the owner's Claude Code settings, so the owner
+    runs that step or approves it.
+  - The `cim worker run` live run is marked pending API credits.
