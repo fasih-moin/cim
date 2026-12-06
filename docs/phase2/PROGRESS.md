@@ -103,3 +103,27 @@ Newest entry last. Each entry: date, milestone, then done / in progress / blocke
 - After design approval, PR-B (`feat(connections): add the connection registry`).
 - Proposed small follow-up: make the pre-commit hook run the locked ruff, so there is only one
   ruff version.
+
+## 2026-12-06: design approved; SDK 2.x merged; one ruff for pre-commit and CI
+
+**Done**
+- PR #3 `build(deps): move to the MCP Python SDK 2.x`, squash-merged as `0c81ec7`.
+- PR #2 `docs(phase2): connections layer research and design`, squash-merged as `ab59847`.
+  **The design and decisions D1–D10 are approved.**
+- The owner asked Claude to merge #2 and #3, and each was merged only with `push-gate` and
+  `merge-gate` green.
+- #2 first failed CI. Ruff 0.16 also formats Python code blocks inside Markdown, and the SDK
+  example in the research notes was not in ruff's style. Fixed in the PR. The lesson: run the
+  full gate on docs-only changes too (now written in `CLAUDE.md`).
+- This PR: the pre-commit ruff hooks run the locked ruff through `uv run` with exactly CI's
+  commands. The separately pinned ruff v0.9.10 is gone, and
+  `tests/common/test_precommit_config.py` guards against drift. `pytest -m "not lab"`:
+  569 passed.
+
+**In progress**
+- `chore(pre-commit): run the locked ruff with CI's commands`.
+
+**Next**
+- PR-B `feat(connections): add the connection registry`: `connections.toml` model and
+  validation, secrets resolution, the state machine, and state projected from events
+  (design §3, §11).
