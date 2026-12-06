@@ -258,6 +258,10 @@ def _plain_label(kind: str, payload: Mapping[str, Any], artefact: StoredArtefact
     if kind == "alert" and isinstance(code, str):
         worded = code + (f" ({text})" if text else "")
         return f"{name}: {worded}" if name else worded
+    if kind == "broker" and isinstance(payload.get("event"), str):
+        why = payload.get("reason") or payload.get("tool") or ""
+        worded = str(payload["event"]) + (f" ({why})" if isinstance(why, str) and why else "")
+        return f"{name}: {worded}" if name else worded
     return f"{name}: {kind}" if name else kind
 
 
