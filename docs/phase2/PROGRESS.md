@@ -202,3 +202,31 @@ Newest entry last. Each entry: date, milestone, then done / in progress / blocke
 
 **Next**
 - PR-D `feat(skills): add the skills adapter`.
+
+## 2026-12-06: PR #6 merged; PR-D, the skills adapter
+
+**Done**
+- PR #6 (PR-C, the MCP adapters and the sandboxed launch) squash-merged as `5422867`, both
+  gates green, at the owner's request. Its 749 CI tests included the real-sandbox `sys` tests
+  (none skipped on the runner).
+- PR-D (design §4.4, §5.1), `cim.connections.skills`:
+  - **Pin, `cim-skill-manifest/1`:** the parsed frontmatter plus every file (path, mode,
+    size, SHA-256). Symlinks are pinned by target, and a symlink out of the folder, or any
+    special file, is refused. `.git/` is left out; everything else counts, a new `.pyc`
+    included. Limits: 2000 files, 50 MB.
+  - **Frontmatter:** real YAML (`yaml.safe_load`; PyYAML is now a runtime dependency). A
+    missing description or invalid YAML refuses the skill. Other spec deviations are
+    findings, and the skill still loads (the specification asks for leniency).
+  - **Actions:** `load` (instructions and file list), `read` (text files under `references/`
+    and `assets/` only), and `run` (`.py`/`.sh` helpers under `scripts/` only, at most 32
+    args, run through Phase 1's `cim skills exec`: its own systemd scope, strace, clean
+    environment, behaviour record and scoring). `read`/`run` are refused until `load` in the
+    same session.
+  - 43 tests (`sys` ones on real scopes and strace), 98% coverage of the module.
+
+**Next**
+- PR-E `feat(broker): add the broker and hash-chained event log`, the largest PR:
+  - envelope v1.2 (the `broker` kind);
+  - redaction and HMAC content hashes, anchors and `cim log verify`;
+  - the broker daemon and socket API, the call path, policy and content rules;
+  - pin re-checks, quarantine and approval.
