@@ -418,6 +418,27 @@ Every disconnect writes `connection.disconnected` with the reason, a detail stri
 and the thresholds in force, and then `connection.process_exited` once the scope is gone. The
 watchdog runs on the broker's own monotonic clock. Tests inject the clock.
 
+**As built (PR-F):**
+- The watchdog looks at every open connection once a second (`WATCH_INTERVAL_S`). The call path
+  enforces the allow-list, rate, budget, error run and a server lost mid-call itself.
+- `server_unreachable` is immediate, not after 3 failures. The SDK's Streamable HTTP transport
+  ends at its first failed request, so nothing is left to retry. An HTTP server that answers
+  with errors counts toward `consecutive_errors` instead.
+- `list_changed`: a legacy server sends it unasked. A 2026-07-28 server sends it only on a
+  `subscriptions/listen` stream, which the broker opens when the server advertises
+  `tools.listChanged`.
+- Skill folders are re-hashed by the timer and before every call. There is no inotify watch
+  yet, so an edit is found within `recheck_interval_s` (60 s) or at the next call.
+- A definition that can no longer be read (a re-check fails while the server still runs, or a
+  skill folder is gone) is quarantined as `definition_drift`, because the pin cannot be shown to
+  hold.
+- A call refused for invalid arguments counts as an error (§4.6). Rate and budget count every
+  call that passes step 2.
+- The call budget is per session and connection; it survives a reconnect and ends with the
+  session.
+- The token budget belongs to the worker (PR-G), which ends its session; the session end then
+  disconnects.
+
 ## 7. The Connections section: CLI and dashboard
 
 The Phase 1 dashboard exists (`cim dashboard`), so the owner's rule applies: **add a Connections

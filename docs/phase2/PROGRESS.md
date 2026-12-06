@@ -349,3 +349,47 @@ Newest entry last. Each entry: date, milestone, then done / in progress / blocke
 - PR-F `feat(broker): add auto-disconnect`: idle, consecutive errors and timeouts, crash
   detection, rate and call budgets, timer and `list_changed` re-checks, a disconnect on
   tool-not-allowed.
+
+## 2026-12-06: PR #10 merged (PR-E complete); PR-F, auto-disconnect
+
+**Done**
+- PR #10 (E2b, the broker daemon) squash-merged as `8b1c24a` at the owner's request, with both
+  gates green (893 tests). PR-E (broker and event log) is complete.
+- PR-F, design §6. Every trigger leads to a recorded disconnect or quarantine:
+
+  | Trigger | Where it is found | Result |
+  |---|---|---|
+  | Idle | Watchdog pass | `disconnected` (`idle_timeout`) |
+  | Drift | Timer re-check, `list_changed` re-check, pre-call re-check | `quarantined` (`definition_drift`) |
+  | Consecutive errors or timeouts | Call path | `error` (`consecutive_errors`) |
+  | Server exits (stdio) | Mid-call, before a call, or a watchdog pass | `error` (`server_crashed`) |
+  | Server goes away (HTTP) | Same | `error` (`server_unreachable`) |
+  | Call rate (sliding 60 s) | Call path | refused, then `disconnected` (`rate_limit`) |
+  | Session call budget | Call path | refused, then `disconnected` (`call_budget_exhausted`) |
+  | A tool that is not exposed | Call path | refused, then `disconnected` (`tool_not_allowed`) |
+
+  - **Watchdog** (`cim.connections.watchdog`): one pass per second on the broker's own
+    monotonic clock, which tests inject.
+  - **`list_changed`:** a 2026-07-28 server sends it only on a `subscriptions/listen` stream,
+    which the broker now opens when the server advertises `tools.listChanged`. Legacy servers
+    send it unasked; the adapter's tee catches both.
+  - **Disconnect records:** every `connection.disconnected` now carries the counters and the
+    thresholds in force, and `connection.process_exited` follows once the server is gone.
+  - **Found and fixed:** a server that died between calls was reported as a "broker fault". It
+    is now `server_crashed` or `server_unreachable`. A definition that can no longer be read is
+    quarantined, because the pin cannot be shown to hold.
+  - **Recorded in design §6 ("As built"):**
+    - HTTP is unreachable at the first failure, because the SDK's transport ends there;
+    - skill folders are re-hashed by the timer, not inotify;
+    - a call refused for invalid arguments counts as an error;
+    - the token budget belongs to the worker (PR-G).
+  - **Tests:**
+    - one per trigger, both eras for `list_changed`, and a real SDK HTTP server killed
+      mid-session;
+    - a `sys` test in which a sandboxed server dies: the watchdog finds it, and its systemd
+      scope is gone.
+
+**Next**
+- PR-G `feat(worker): add the worker model tool loop`: the `anthropic` SDK, `ModelClient` and
+  a scripted client for tests, `claude-sonnet-5-5` at effort `low`, budgets and session
+  events.
