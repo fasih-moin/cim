@@ -484,6 +484,24 @@ cim log verify [--store P] [--anchors F] / cim log anchor [--to PATH]
 - **Approve stays CLI-only** (decision D5). Re-trusting a definition needs the full review in a
   terminal, and that should not be one click away from a page that can be targeted by CSRF.
 
+**As built (PR-I):**
+- **Data.** The page gets everything from the broker daemon over its socket
+  (`cim.dashboard.connections`); it never reads the store for this page. The reads are
+  `GET /api/connections` (daemon status, every connection, the latest 40 events; the page polls
+  it every 2 s) and `GET /api/connections/<id>` (state, thresholds, findings at the last read,
+  the latest 20 events). `connections.history` with no id gives everyone's events.
+- **Actions.** `POST /api/connections/<id>/connect|disconnect` answer 404 unless the dashboard
+  runs with `--actions`. With it, each request needs a per-run token (`X-CIM-Token`, separate
+  from the Phase 1 demo token, compared in constant time), a local Host and a local or absent
+  Origin, and a JSON body of at most 16 KiB. A disconnect is logged with the detail
+  `dashboard: <reason>`.
+- **Untrusted text.** Tool names, findings and details come from servers, so the page builds
+  every element with `textContent`. It is served with a CSP that allows only its own
+  nonce-tagged style and script, and requests to itself, plus `X-Frame-Options: DENY` and
+  `nosniff`.
+- **`cim dashboard`** gains `--socket` (default: the daemon's socket) and `--actions`. The
+  status board links to `/connections`.
+
 ## 8. Worker model tool loop
 
 - **Owner's decision:**

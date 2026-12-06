@@ -17,7 +17,8 @@ its clients. It holds every server process and credential, and the clients hold 
 Methods:
 - `broker.status`, `broker.stop`
 - `connections.list`, `connections.status {id}` (with its thresholds),
-  `connections.history {id, limit?}` (its latest events, as stored), `connections.connect {id}`,
+  `connections.history {id?, limit?}` (the latest events as stored: a connection's, or with no
+  id everyone's), `connections.connect {id}`,
   `connections.disconnect {id, detail?}`, `connections.review {id}`,
   `connections.approve {id, manifest_hash}`, `connections.reload` (read `connections.toml`
   again and log what was added, changed or removed)
@@ -277,15 +278,16 @@ class Daemon:
         return found
 
     async def _history(self, params: dict[str, Any], _started: set[str]) -> list[dict[str, Any]]:
-        cid = _text(params, "id")
-        if cid not in self.broker.registry:
+        cid = _text(params, "id") if "id" in params else None
+        if cid is not None and cid not in self.broker.registry:
             raise _RequestError(REFUSED, f"no connection {cid!r}")
         limit = _count(params, "limit", 20)
         if not 1 <= limit <= MAX_HISTORY:
             raise _RequestError(INVALID_PARAMS, f"limit must be 1 to {MAX_HISTORY}")
-        records = await anyio.to_thread.run_sync(self.broker.log.records)
-        mine = [r for r in records if connection_of(r.event) == cid]
-        return [record.model_dump(mode="json") for record in mine[-limit:]]
+        records = list(self.broker.log.records())  # the store's connection is this thread's
+        if cid is not None:
+            records = [r for r in records if connection_of(r.event) == cid]
+        return [record.model_dump(mode="json") for record in records[-limit:]]
 
     async def _reload(self, _params: dict[str, Any], _started: set[str]) -> dict[str, Any]:
         if self._reload_config is None:
