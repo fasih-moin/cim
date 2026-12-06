@@ -5,7 +5,8 @@ systemd-run --user --scope --quiet --collect --unit=cim-mcp-<id>-<inv>
             -p MemoryMax=… -p TasksMax=… -p CPUQuota=… --
   env --unset=<every variable the server must not see> --
   bwrap --die-with-parent --new-session [--unshare-net] --ro-bind / / --dev /dev --proc /proc
-        --tmpfs /tmp --bind <home> <home> [--bind <writable> …] --chdir <cwd> --
+        --tmpfs /tmp --tmpfs <user home> --tmpfs <user runtime dir>
+        [--ro-bind <shown> <shown> …] --bind <home> <home> [--bind <writable> …] --chdir <cwd> --
   <command …>
 ```
 
@@ -24,6 +25,14 @@ systemd-run --user --scope --quiet --collect --unit=cim-mcp-<id>-<inv>
   `network = true`. Without `bwrap`, a connection that asks for `network = false` is refused,
   never silently run with the network. A connection with `network = true` then runs in its
   scope only.
+- **Hidden:** the user's home and runtime folder (`$XDG_RUNTIME_DIR`) are empty inside the
+  sandbox. The live tests showed why: read-only is still readable, so a server could read SSH
+  keys, the `.env` secrets, other tools' credentials and CIM's evidence key; and the runtime
+  folder holds the broker's own socket, which a same-user process could use to approve itself.
+  The server gets back, read-only, only what it needs (`shown_paths`): the absolute paths in its
+  command (for a program in a Python virtual environment, that environment and the interpreter
+  it was made from), its `cwd`, and the connection's `readable` paths. Its fresh `HOME` and
+  `writable` paths are then mounted read-write on top.
 """
 
 from __future__ import annotations
@@ -89,6 +98,9 @@ def plan_launch(
     missing = [str(path) for path in connection.writable if not path.is_dir()]
     if missing:
         raise SandboxError(f"{connection.id}: writable paths must be existing folders: {missing}")
+    unreadable = [str(path) for path in connection.readable if not path.exists()]
+    if unreadable:
+        raise SandboxError(f"{connection.id}: readable paths must exist: {unreadable}")
     if connection.cwd is not None and not connection.cwd.is_dir():
         raise SandboxError(f"{connection.id}: cwd is not a folder: {connection.cwd}")
     if "XDG_RUNTIME_DIR" not in host_env:
@@ -124,7 +136,7 @@ def plan_launch(
         "--",
     ]
     if bwrap is not None:
-        argv += _bwrap(bwrap, connection, home)
+        argv += _bwrap(bwrap, connection, home, hidden_roots(host_env))
     argv += connection.command
     return LaunchPlan(
         argv=tuple(argv),
@@ -139,11 +151,82 @@ def plan_launch(
     )
 
 
-def _bwrap(bwrap: str, connection: McpStdioConnection, home: Path) -> list[str]:
+def hidden_roots(host_env: Mapping[str, str]) -> tuple[Path, ...]:
+    """The user's home and runtime folder: empty inside the sandbox."""
+    found: list[Path] = []
+    for name in ("HOME", "XDG_RUNTIME_DIR"):
+        value = host_env.get(name, "").strip()
+        if not value:
+            continue
+        path = Path(value)
+        if path.is_absolute() and path != Path("/") and path.is_dir() and path not in found:
+            found.append(path)
+    return tuple(found)
+
+
+def _under(path: Path, roots: tuple[Path, ...]) -> bool:
+    return any(path == root or path.is_relative_to(root) for root in roots)
+
+
+def _venv_of(path: Path) -> Path | None:
+    """The virtual environment a program lives in (`<venv>/bin/<program>`), if any."""
+    for candidate in (path.parent.parent, path.parent):
+        if (candidate / "pyvenv.cfg").is_file():
+            return candidate
+    return None
+
+
+def _interpreter_of(venv: Path) -> Path | None:
+    """The installation a virtual environment was made from (`home` in its pyvenv.cfg)."""
+    try:
+        text = (venv / "pyvenv.cfg").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        key, sep, value = line.partition("=")
+        if sep and key.strip() == "home" and value.strip():
+            bin_dir = Path(value.strip())
+            return bin_dir.parent if bin_dir.name == "bin" else bin_dir
+    return None
+
+
+def shown_paths(connection: McpStdioConnection, hidden: tuple[Path, ...]) -> tuple[Path, ...]:
+    """What, under the hidden folders, the server needs to see (read-only)."""
+    wanted: list[Path] = [*connection.readable]
+    for arg in connection.command:
+        if not arg.startswith("/"):
+            continue
+        path = Path(arg)
+        if not path.exists():
+            continue
+        venv = _venv_of(path) if path.is_file() else None
+        wanted.append(venv or path)
+        if path.resolve() != path:
+            wanted.append(path.resolve())
+        if venv is not None:
+            interpreter = _interpreter_of(venv)
+            if interpreter is not None and interpreter.is_dir():
+                wanted += [interpreter, interpreter.resolve()]
+    if connection.cwd is not None:
+        wanted.append(connection.cwd)
+    shown: list[Path] = []
+    for path in wanted:
+        if _under(path, hidden) and path not in shown and path not in connection.writable:
+            shown.append(path)
+    return tuple(shown)
+
+
+def _bwrap(
+    bwrap: str, connection: McpStdioConnection, home: Path, hidden: tuple[Path, ...]
+) -> list[str]:
     args = [bwrap, "--die-with-parent", "--new-session"]
     if not connection.network:
         args.append("--unshare-net")
     args += ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
+    for root in hidden:
+        args += ["--tmpfs", str(root)]
+    for path in shown_paths(connection, hidden):
+        args += ["--ro-bind", str(path), str(path)]
     args += ["--bind", str(home), str(home)]
     for path in connection.writable:
         args += ["--bind", str(path), str(path)]
