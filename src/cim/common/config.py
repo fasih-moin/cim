@@ -33,6 +33,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 CONFIG_ENV = "CIM_CONFIG"
 SKILL_ROOTS_ENV = "CIM_SKILL_ROOTS"  # the same name cim.skills.inventory reads
 FILE_NAME = "cim.toml"
+CONNECTIONS_FILE_NAME = "connections.toml"  # Phase 2 broker connections (cim.connections)
 DEFAULT_STORE = Path("logs/cim-store.sqlite")
 
 _SECRET_KEY = re.compile(r"token|secret|password|passwd", re.IGNORECASE)
@@ -128,6 +129,10 @@ class WatchdogSettings(_Section):
     max_restarts: int = Field(default=5, ge=1)  # in 10 minutes; then give up on that child
 
 
+class ConnectionsSettings(_Section):
+    file: Path | None = None  # default: connections.toml next to this cim.toml
+
+
 class CimConfig(_Section):
     """Everything `cim.toml` can say, with today's defaults for whatever it leaves out."""
 
@@ -139,17 +144,36 @@ class CimConfig(_Section):
     dashboard: DashboardSettings = DashboardSettings()
     scorer: ScorerSettings = ScorerSettings()
     watchdog: WatchdogSettings = WatchdogSettings()
+    connections: ConnectionsSettings = ConnectionsSettings()
 
     @property
     def store_path(self) -> Path:
         return self.store.path
+
+    @property
+    def connections_path(self) -> Path:
+        """`[connections] file`, else `connections.toml` next to this file, else ./ (no file)."""
+        if self.connections.file is not None:
+            return self.connections.file
+        if self.source is not None:
+            return self.source.parent / CONNECTIONS_FILE_NAME
+        return Path(CONNECTIONS_FILE_NAME)
 
     def server(self, server_id: str) -> McpServerSettings | None:
         """`[mcp.servers.<server_id>]`, or None when the file does not name that server."""
         return self.mcp.servers.get(server_id)
 
 
-_FILE_KEYS = ("log_level", "store", "skills", "mcp", "dashboard", "scorer", "watchdog")
+_FILE_KEYS = (
+    "log_level",
+    "store",
+    "skills",
+    "mcp",
+    "dashboard",
+    "scorer",
+    "watchdog",
+    "connections",
+)
 
 
 def find_config(
@@ -259,6 +283,9 @@ def _with_paths(raw: Mapping[str, Any], base: Path | None) -> dict[str, Any]:
     store = out.get("store")
     if isinstance(store, Mapping) and "path" in store:
         out["store"] = {**store, "path": _resolve(store["path"], base)}
+    connections = out.get("connections")
+    if isinstance(connections, Mapping) and "file" in connections:
+        out["connections"] = {**connections, "file": _resolve(connections["file"], base)}
     skills = out.get("skills")
     if isinstance(skills, Mapping) and isinstance(skills.get("roots"), list):
         roots = tuple(_resolve(item, base) for item in skills["roots"])

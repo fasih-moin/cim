@@ -1,0 +1,48 @@
+# connections.toml: the MCP servers and skills the broker may open (Phase 2).
+# Design: docs/phase2/design/connections.md, section 3.1.
+#
+# Copy this to connections.toml next to your cim.toml, or point [connections] file at it.
+# The broker launches and connects only what is listed here; nothing else.
+#
+# No secrets here. A header or environment value whose name looks secret (Authorization,
+# *_TOKEN, *_API_KEY, ...) must be a reference, ${secret:NAME}. The broker reads its value from
+# the environment variable CIM_SECRET_NAME, or from the gitignored .env, when it connects.
+# Relative paths (cwd, writable, a skill's path) are taken from this file's folder.
+
+# Thresholds for every connection; each one can override them in its own `thresholds` table.
+[defaults]
+idle_timeout_s = 900                    # disconnect after this long without a call
+call_timeout_s = 30                     # one tool call; a timeout counts as an error
+max_consecutive_errors = 3              # then disconnect (status: error)
+calls_per_minute = 30                   # sliding window; more is refused and disconnects
+max_calls_per_session = 200             # per worker session
+max_result_bytes = 65536                # cap on what one call returns to the model
+recheck = "every_call"                  # re-check the definition pin before every call...
+recheck_interval_s = 60                 # ...and on this timer ("timer_only": timer alone)
+on_suspicious_result = "quarantine"     # or "withhold": drop the result, flag, stay connected
+persist_after_session = false           # true: stay connected when the worker session ends
+
+# An MCP server the broker launches (stdio), in its own systemd scope and sandbox.
+[[connection]]
+id = "fs"                               # a-z, 0-9 and '-', up to 24 characters
+type = "mcp-stdio"
+command = ["npx", "-y", "@modelcontextprotocol/server-filesystem", "~/cim-sandbox"]
+cwd = "~/cim-sandbox"
+network = false                         # no network inside the sandbox (bwrap --unshare-net)
+writable = ["~/cim-sandbox"]            # everything else is read-only to the server
+limits = { memory_max = "512M", tasks_max = 64, cpu_quota = "100%" }
+tools = ["read_text_file", "list_directory", "write_file"]   # optional allow-list
+thresholds = { idle_timeout_s = 600 }   # overrides [defaults] for this connection only
+
+# An MCP server reached over Streamable HTTP. Remote servers must use https://.
+# [[connection]]
+# id = "docs"
+# type = "mcp-http"
+# url = "http://127.0.0.1:9000/mcp"
+# headers = { Authorization = "Bearer ${secret:DOCS_TOKEN}" }   # set CIM_SECRET_DOCS_TOKEN
+
+# An Agent Skill folder. Its scripts run only through `cim skills exec`'s scoped, traced path.
+[[connection]]
+id = "word-count"
+type = "skill"
+path = "corpora/skills/word-count"

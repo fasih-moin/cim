@@ -43,6 +43,9 @@ inotify = true                          # also sweep on file notifications
 host = "127.0.0.1"
 port = 8765
 
+[connections]                           # Phase 2 broker (docs/phase2/design/connections.md)
+# file = "connections.toml"             # default: connections.toml next to this file
+
 [scorer]                                # T-16 (docs/T16_SHARED_SCORER_DESIGN.md)
 threshold_milli = 4000                  # z >= 4.0 for numeric features
 
