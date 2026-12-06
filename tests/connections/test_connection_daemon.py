@@ -20,8 +20,10 @@ from cim.connections.broker import Broker
 from cim.connections.client import BrokerClient, BrokerClientError, events
 from cim.connections.daemon import (
     DaemonError,
+    cim_scope_of,
     default_socket_path,
     prepare_socket,
+    scope_in_cgroup,
     serve_broker,
 )
 from cim.connections.eventlog import EventLog, read_anchors
@@ -245,3 +247,40 @@ def test_default_socket_path() -> None:
     )
     with pytest.raises(DaemonError, match="XDG_RUNTIME_DIR"):
         default_socket_path({})
+
+
+def test_a_process_cim_runs_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def body() -> None:
+        async with daemon(tmp_path) as (sock, _broker, _stop):
+            monkeypatch.setattr(daemon_module, "cim_scope_of", lambda _pid: "cim-mcp-fs-1.scope")
+            refused = await _raw(sock, b'{"jsonrpc": "2.0", "id": 1, "method": "broker.status"}\n')
+            assert refused["error"]["code"] == -32001
+            assert "a process CIM runs (cim-mcp-fs-1.scope)" in refused["error"]["message"]
+
+    anyio.run(body)
+
+
+@pytest.mark.parametrize(
+    ("text", "scope"),
+    [
+        (
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/cim-mcp-fs-ab12.scope\n",
+            "cim-mcp-fs-ab12.scope",
+        ),
+        (
+            "0::/user.slice/user@1000.service/app.slice/cim-skill-wc-9f.scope\n",
+            "cim-skill-wc-9f.scope",
+        ),
+        ("0::/user.slice/user@1000.service/app.slice/app-org.gnome.Terminal.scope\n", None),
+        ("0::/user.slice/user@1000.service/app.slice/cim-mcp-x.service\n", None),
+        ("12:memory:/cim-mcp-old-v1.scope\n0::/\n", "cim-mcp-old-v1.scope"),
+        ("", None),
+    ],
+)
+def test_cim_scopes_are_recognised_in_cgroup_text(text: str, scope: str | None) -> None:
+    assert scope_in_cgroup(text) == scope
+
+
+def test_the_current_process_is_not_in_a_cim_scope() -> None:
+    assert cim_scope_of(os.getpid()) is None
+    assert cim_scope_of(2**22 + 12345) is None  # no such process
