@@ -15,6 +15,10 @@ One `McpAdapter` per connected server, on the MCP SDK v2 `Client`:
   says now.
 - **No server-initiated input:** an `input_required` result (sampling, elicitation, roots in
   2026-07-28) is refused, never answered (`input_required_max_rounds=0`).
+- **Tool-list changes:** the tee notes every `notifications/tools/list_changed`, so the broker
+  can re-check the pin at once (`take_list_changed`). A legacy server sends it unasked; a
+  2026-07-28 server sends it only on a `subscriptions/listen` stream, which `watching()` opens
+  when the server says it announces changes.
 - **Closing** ends the session, then runs the connection's close hook: kill the stdio
   server's scope and remove its HOME, or close the HTTP client, which the SDK leaves open.
 """
@@ -38,12 +42,14 @@ from mcp import Client, InputRequiredRoundsExceededError, MCPError, StdioServerP
 from mcp.client import Transport
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
+from mcp.client.subscriptions import SubscriptionLost
 from mcp.shared.message import SessionMessage
 from mcp.types import (
     CONNECTION_CLOSED,
     REQUEST_TIMEOUT,
     Implementation,
     JSONRPCError,
+    JSONRPCNotification,
     JSONRPCRequest,
     JSONRPCResponse,
 )
@@ -57,6 +63,8 @@ MAX_TOOLS = 1000
 MAX_DEFINITION_BYTES = 2 * 1024 * 1024
 MAX_PAGES = 100
 STDERR_TAIL_BYTES = 4096
+LISTEN_TIMEOUT_S = 10.0
+TOOLS_LIST_CHANGED = "notifications/tools/list_changed"
 SERVER_INFO_KEY = "io.modelcontextprotocol/serverInfo"
 
 Era = Literal["modern", "legacy"]
@@ -99,6 +107,7 @@ class RawTee:
         self._newest: dict[str, str | int] = {}
         self._results: dict[str, dict[str, Any]] = {}
         self.closed = False
+        self.list_changed = False  # a notifications/tools/list_changed arrived since last taken
 
     def sent(self, item: SessionMessage) -> None:
         message = item.message
@@ -111,6 +120,9 @@ class RawTee:
         if not isinstance(item, SessionMessage):
             return
         message = item.message
+        if isinstance(message, JSONRPCNotification) and message.method == TOOLS_LIST_CHANGED:
+            self.list_changed = True
+            return
         if isinstance(message, JSONRPCResponse | JSONRPCError) and message.id is not None:
             method = self._methods.pop(message.id, None)
             if method is None or self._newest.get(method) != message.id:
@@ -223,6 +235,7 @@ class McpAdapter:
         self._stack: AsyncExitStack | None = None
         self._client: Client | None = None
         self._handshake: dict[str, Any] = {}
+        self.listening = False  # a subscriptions/listen stream for tool-list changes is open
 
     async def __aenter__(self) -> Self:
         stack = AsyncExitStack()
@@ -282,6 +295,39 @@ class McpAdapter:
         return "modern" if self.client.protocol_version in MODERN_PROTOCOL_VERSIONS else "legacy"
 
     @property
+    def announces_changes(self) -> bool:
+        """The server says it sends `notifications/tools/list_changed`."""
+        capabilities = self._handshake.get("capabilities")
+        tools = capabilities.get("tools") if isinstance(capabilities, dict) else None
+        return isinstance(tools, dict) and tools.get("listChanged") is True
+
+    @asynccontextmanager
+    async def watching(self) -> AsyncIterator[None]:
+        """Ask the server to announce tool-list changes while inside, where it can.
+
+        A legacy server sends them unasked. A 2026-07-28 server sends them only on a
+        `subscriptions/listen` stream; if it refuses or never acknowledges one, `listening`
+        stays False and the broker's timer and pre-call re-checks still catch a change.
+        """
+        async with AsyncExitStack() as stack:
+            if self.era == "modern" and self.announces_changes:
+                with anyio.move_on_after(LISTEN_TIMEOUT_S):
+                    try:
+                        await stack.enter_async_context(self.client.listen(tools_list_changed=True))
+                        self.listening = True
+                    except (MCPError, SubscriptionLost, TimeoutError):
+                        self.listening = False
+            try:
+                yield
+            finally:
+                self.listening = False
+
+    def take_list_changed(self) -> bool:
+        """Whether the server announced a tool-list change since the last call."""
+        changed, self._tee.list_changed = self._tee.list_changed, False
+        return changed
+
+    @property
     def alive(self) -> bool:
         """False once the transport has ended: the server exited or the stream broke."""
         return self._client is not None and not self._tee.closed
@@ -303,6 +349,8 @@ class McpAdapter:
                     server = await client.session.send_discover(client.protocol_version)
                 except MCPError as exc:
                     raise AdapterError(f"server/discover failed: {_describe(exc)}") from None
+                except (anyio.BrokenResourceError, anyio.ClosedResourceError):
+                    raise AdapterError("server/discover failed: the transport is closed") from None
                 self._tee.take("server/discover")
                 info = server.get("_meta", {}).get(SERVER_INFO_KEY, {})
             else:

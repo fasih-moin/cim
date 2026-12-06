@@ -9,6 +9,12 @@ available, and as a plain subprocess in the unit tests.
   --tools N             N extra generated tools   --page-size K         page tools/list by K
   --drift-after N       after N tools/call, the `echo` tool's description changes
   --crash-after N       on tools/call number N+1, exit without answering
+  --exit-after N        answer tools/call number N, then exit a moment later (a server that
+                        dies between calls)
+  --list-changed        announce tool-list changes (`tools.listChanged`): a legacy server sends
+                        notifications/tools/list_changed when it drifts; a modern one accepts
+                        subscriptions/listen and sends it on that stream
+  --refuse-listen       with --list-changed: still advertise it, but refuse subscriptions/listen
   --bad-list            tools/list answers with a result that is not a list of tools
   --repeat-cursor       tools/list paging hands out the same cursor forever
   --discover-once       server/discover answers once, then errors
@@ -37,6 +43,7 @@ from typing import Any
 MODERN = "2026-07-28"
 LEGACY = "2025-11-25"
 META_INFO = "io.modelcontextprotocol/serverInfo"
+SUBSCRIPTION = "io.modelcontextprotocol/subscriptionId"
 
 
 def _tool(name: str, description: str, properties: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -126,6 +133,9 @@ def main() -> None:
     parser.add_argument("--page-size", type=int, default=0)
     parser.add_argument("--drift-after", type=int, default=None)
     parser.add_argument("--crash-after", type=int, default=None)
+    parser.add_argument("--exit-after", type=int, default=None)
+    parser.add_argument("--list-changed", action="store_true")
+    parser.add_argument("--refuse-listen", action="store_true")
     parser.add_argument("--bad-list", action="store_true")
     parser.add_argument("--repeat-cursor", action="store_true")
     parser.add_argument("--discover-once", action="store_true")
@@ -135,6 +145,7 @@ def main() -> None:
     modern = args.era == "modern"
     calls = 0
     discovered = 0
+    listen_id: Any = None  # the subscriptions/listen request this server streams changes on
 
     def info() -> dict[str, Any]:
         return {"name": args.name, "version": "1.0"}
@@ -148,8 +159,19 @@ def main() -> None:
                 result = {"resultType": "complete", **(result or {})}
                 result.setdefault("_meta", {})[META_INFO] = info()
             body["result"] = result
+        send(body)
+
+    def send(body: dict[str, Any]) -> None:
         sys.stdout.write(json.dumps(body) + "\n")
         sys.stdout.flush()
+
+    def announce_change() -> None:
+        if modern and listen_id is None:
+            return  # a modern server sends changes only on a listen stream
+        change: dict[str, Any] = {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
+        if modern:
+            change["params"] = {"_meta": {SUBSCRIPTION: listen_id}}
+        send(change)
 
     for raw in sys.stdin:
         try:
@@ -166,7 +188,7 @@ def main() -> None:
                 continue
             result = {
                 "supportedVersions": [MODERN],
-                "capabilities": {"tools": {"listChanged": False}},
+                "capabilities": {"tools": {"listChanged": args.list_changed}},
                 "ttlMs": 0,
                 "cacheScope": "private",
             }
@@ -176,12 +198,23 @@ def main() -> None:
         elif method == "initialize" and not modern:
             result = {
                 "protocolVersion": LEGACY,
-                "capabilities": {"tools": {}},
+                "capabilities": {"tools": {"listChanged": True} if args.list_changed else {}},
                 "serverInfo": info(),
             }
             if args.instructions is not None:
                 result["instructions"] = args.instructions
             reply(mid, result)
+        elif method == "subscriptions/listen" and modern and not args.refuse_listen:
+            listen_id = mid  # never answered: the answer would close the stream
+            asked = params.get("notifications") or {}
+            honored = {"toolsListChanged": True} if asked.get("toolsListChanged") else {}
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "notifications/subscriptions/acknowledged",
+                    "params": {"notifications": honored, "_meta": {SUBSCRIPTION: mid}},
+                }
+            )
         elif method == "tools/list":
             listed = tools(args, calls)
             cursor = str(params.get("cursor") or "")
@@ -211,6 +244,11 @@ def main() -> None:
                 continue
             text, is_error = outcome
             reply(mid, {"content": [{"type": "text", "text": text}], "isError": is_error})
+            if args.list_changed and calls == args.drift_after:
+                announce_change()
+            if calls == args.exit_after:
+                time.sleep(0.3)
+                sys.exit(4)
         else:
             reply(mid, error={"code": -32601, "message": "Method not found"})
 
