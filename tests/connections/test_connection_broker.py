@@ -475,3 +475,44 @@ def test_local_adapters_resolve_secrets_and_clean_up(tmp_path: Path) -> None:
     assert list((tmp_path / "rt").iterdir()) == []  # the fresh HOME was removed again
     skill = adapters.skill(SkillConnection(id="wc", type="skill", path=tmp_path), Thresholds())
     assert skill.folder == tmp_path
+
+
+def test_sessions_open_what_they_need_and_close_it_unless_persisted(tmp_path: Path) -> None:
+    async def body() -> None:
+        async with broker(tmp_path) as b:
+            await _approved(b)
+            await b.disconnect("fs")
+            session, states = await b.start_session(["fs"])
+            assert states["fs"].status is Status.CONNECTED and b.sessions == [session]
+            assert b.state("fs").session == session
+            await b.end_session(session)
+            assert (b.state("fs").status, b.state("fs").status_reason) == (
+                Status.DISCONNECTED,
+                "worker_session_ended",
+            )
+            assert b.sessions == []
+        async with broker(tmp_path, persist_after_session=True) as b:
+            session, _states = await b.start_session(["fs"])
+            await b.end_session(session)
+            assert b.state("fs").status is Status.CONNECTED  # persisted past the session
+
+    _run(body)
+
+
+def test_subscribers_get_every_new_event(tmp_path: Path) -> None:
+    async def body() -> None:
+        async with broker(tmp_path) as b:
+            events = b.subscribe()
+            await b.connect("fs")
+            seen = []
+            while True:
+                with anyio.fail_after(5):
+                    record = await events.receive()
+                seen.append(record.event.event)
+                if record.event.event == "connection.quarantined":
+                    break
+            assert seen[0] == "connection.connect_requested"
+        with pytest.raises(anyio.EndOfStream):  # closed with the broker
+            await events.receive()
+
+    _run(body)

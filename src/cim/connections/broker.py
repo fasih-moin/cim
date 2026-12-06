@@ -54,6 +54,7 @@ from typing import Any, Literal, Protocol
 
 import anyio
 from anyio.abc import TaskGroup
+from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from jsonschema import SchemaError
 from jsonschema.validators import validator_for
 
@@ -266,6 +267,8 @@ class Broker:
         self._live: dict[str, _Live] = {}
         self._seen: dict[tuple[str, str], list[ToolHash]] = {}  # (id, manifest) -> tool hashes
         self._lock = anyio.Lock()
+        self._subscribers: list[MemoryObjectSendStream[EventRecord]] = []
+        self._sessions: dict[str, set[str]] = {}  # session -> connections it opened
 
     @classmethod
     @asynccontextmanager
@@ -327,7 +330,10 @@ class Broker:
         await holder.done.wait()
 
     async def close(self) -> None:
-        """Disconnect everything still open."""
+        """Disconnect everything still open, and end the event streams."""
+        for subscriber in self._subscribers:
+            subscriber.close()
+        self._subscribers.clear()
         for cid in list(self._live):
             await self.disconnect(cid, reason="broker_stopped", detail="the broker is stopping")
 
@@ -341,7 +347,57 @@ class Broker:
             transition(self.registry.get(cid), EventRecord(ts=ts, event=event))  # raises first
         written = self.log.append(event, ts=ts)
         self.registry.apply(written.record)
+        for subscriber in list(self._subscribers):
+            try:
+                subscriber.send_nowait(written.record)
+            except (anyio.WouldBlock, anyio.BrokenResourceError, anyio.ClosedResourceError):
+                self._subscribers.remove(subscriber)  # too slow, or gone: never block the broker
+                subscriber.close()
         return written.record
+
+    def subscribe(self, buffer: int = 1000) -> MemoryObjectReceiveStream[EventRecord]:
+        """Every event recorded from now on, until the receiver closes or falls `buffer` behind."""
+        send, receive = anyio.create_memory_object_stream[EventRecord](buffer)
+        self._subscribers.append(send)
+        return receive
+
+    # -------------------------------------------------------------------------- sessions
+
+    async def start_session(
+        self, connections: Iterable[str] = ()
+    ) -> tuple[str, dict[str, ConnectionState]]:
+        """A new worker session; connects each of `connections` that is not open yet."""
+        session = f"sess-{uuid.uuid4().hex[:12]}"
+        opened: set[str] = set()
+        states: dict[str, ConnectionState] = {}
+        self._sessions[session] = opened
+        for cid in connections:
+            state = self.registry.get(cid) if cid in self.registry else None
+            if state is None or state.status in (Status.DISCONNECTED, Status.ERROR):
+                states[cid] = await self.connect(cid, by="session", session=session)
+                opened.add(cid)
+            else:
+                states[cid] = state
+        return session, states
+
+    async def end_session(
+        self,
+        session: str,
+        *,
+        reason: Literal["worker_session_ended", "worker_lost"] = "worker_session_ended",
+    ) -> None:
+        """End `session`: forget its skill loads; disconnect what it opened (unless persisted)."""
+        opened = self._sessions.pop(session, set())
+        for live in self._live.values():
+            if isinstance(live.adapter, SkillAdapter):
+                live.adapter.forget(session)
+        for cid in sorted(opened):
+            if cid in self._live and not self.config.thresholds(cid).persist_after_session:
+                await self.disconnect(cid, reason=reason, detail=f"session {session} ended")
+
+    @property
+    def sessions(self) -> list[str]:
+        return sorted(self._sessions)
 
     def _connection(self, cid: str) -> Connection:
         try:
