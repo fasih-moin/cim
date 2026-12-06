@@ -484,3 +484,42 @@ Newest entry last. Each entry: date, milestone, then done / in progress / blocke
 **Next**
 - PR-I, the dashboard's Connections page (`/connections`, `/api/connections`).
 - Then 3d, live tests. These need the owner's credentials, and I will ask first.
+
+## 2026-12-07: PR #13 merged; PR-I, the dashboard's Connections page
+
+**Done**
+- PR #13 (PR-H, the CLI) squash-merged as `ec5ce5a` at the owner's request, with both gates
+  green (977 tests).
+- PR-I, design §7: **`/connections` in `cim dashboard`.**
+  - The page shows a status table, a panel for the selected connection (state, pin, counters,
+    thresholds, findings, recent events) and a live event feed. It polls every 2 s.
+  - All its data comes from the broker daemon over the socket; the dashboard holds no
+    connection or credential.
+  - **Connect** and **Disconnect** appear only with `cim dashboard --actions`. They need a
+    per-run token, a local Host and Origin, and a small JSON body.
+  - **Approve stays in the terminal (D5).** A quarantined connection's panel shows the
+    `cim connections review` command.
+  - **Untrusted text is never markup:** elements are built with `textContent`, and a strict
+    nonce-based CSP, `X-Frame-Options: DENY` and `nosniff` apply.
+  - **Checked in a real browser** (headless Firefox): the page renders from real daemon data
+    under its real CSP. A poisoned server's `<IMPORTANT>` description shows as plain text in
+    the findings.
+  - **Found and fixed while building it:** a change I made earlier in this PR moved the
+    daemon's log read for `connections.history` into a worker thread. It broke, because the
+    store's SQLite connection belongs to the event-loop thread. The read is back on the loop
+    thread, and the dashboard tests cover it.
+  - **Tests:**
+    - the page's headers, CSP and nonce, and that no markup is built from data;
+    - the API against a real daemon, including a poisoned definition's findings;
+    - actions off by default; with actions, refused without the token, with a foreign Origin,
+      `null` Origin or foreign Host;
+    - connect, disconnect with a logged reason, an unknown connection, a bad body, an
+      oversized body;
+    - no daemon and no socket.
+
+**Next**
+- 3d, live tests: real MCP servers, real skills and the real worker model (Claude Sonnet 5.5).
+  Before any connection that needs an API key or the owner's accounts, ask the owner, and ask
+  for the worker credentials (`ant auth login`, or `ANTHROPIC_API_KEY` in the gitignored
+  `.env`).
+- 3e, `docs/phase2/LIVE_TEST_REPORT.md`.
