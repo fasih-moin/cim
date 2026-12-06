@@ -32,6 +32,8 @@ from cim.connections.events import (
     CallRefused,
     CallRequest,
     CallResponse,
+    ConnectionAdded,
+    ConnectionRemoved,
     Disconnected,
     Discovered,
     PolicyViolation,
@@ -522,5 +524,57 @@ def test_subscribers_get_every_new_event(tmp_path: Path) -> None:
             assert seen[0] == "connection.connect_requested"
         with pytest.raises(anyio.EndOfStream):  # closed with the broker
             await events.receive()
+
+    _run(body)
+
+
+def test_connections_toml_changes_are_logged_at_start_and_on_reload(tmp_path: Path) -> None:
+    def config(*entries: dict[str, Any]) -> ConnectionsFile:
+        return parse_connections({"connection": list(entries)})
+
+    fs = {"id": "fs", "type": "mcp-stdio", "command": ["fake"]}
+    mail = {"id": "mail", "type": "mcp-stdio", "command": ["fake", "--mail"]}
+    db = tmp_path / "store.sqlite"
+    adapters = FakeAdapters(db)
+
+    async def body() -> None:
+        with BaselineStore(db) as store:
+            log = EventLog(store, key=b"k" * 32, artefact_type=lambda _c: "mcp_server")
+
+            def changes() -> list[tuple[str, str]]:
+                return [
+                    (r.event.event, r.event.connection)
+                    for r in log.records()
+                    if isinstance(r.event, ConnectionAdded | ConnectionRemoved)
+                ]
+
+            async with Broker.running(config(fs), log, adapters):
+                assert changes() == [("connection.added", "fs")]
+            async with Broker.running(config(fs), log, adapters):
+                assert len(changes()) == 1  # nothing new: nothing logged again
+            async with Broker.running(config(fs, mail), log, adapters) as b:  # a hand edit
+                assert changes()[-1] == ("connection.added", "mail")
+                await _approved(b, "mail")
+                moved = {**mail, "command": ["fake", "--moved"]}
+                found = await b.reload(config(fs, moved))
+                assert found == {"added": [], "changed": ["mail"], "removed": []}
+                dropped = _events(b, Disconnected)[-1]
+                assert (dropped.connection, dropped.reason) == ("mail", "manual")
+                assert dropped.detail == "its entry in connections.toml changed"
+                assert b.state("mail").status is Status.DISCONNECTED
+                assert await b.reload(config(moved)) == {
+                    "added": [],
+                    "changed": [],
+                    "removed": ["fs"],
+                }
+                assert "fs" not in {state.id for state in b.registry}
+                with pytest.raises(BrokerError, match="no connection 'fs'"):
+                    await b.connect("fs")
+                assert await b.reload(config(moved, fs)) == {
+                    "added": ["fs"],
+                    "changed": [],
+                    "removed": [],
+                }
+                assert b.state("fs").configured
 
     _run(body)
