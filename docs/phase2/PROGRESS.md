@@ -313,3 +313,39 @@ Newest entry last. Each entry: date, milestone, then done / in progress / blocke
 **Next**
 - E2b `feat(broker): serve the broker on a local socket`: `cim broker serve`, JSON-RPC over
   a Unix socket (owner-only, peer uid checked), sessions, an event stream, auto-anchoring.
+
+## 2026-12-06: PR #9 merged; E2b, the broker daemon
+
+**Done**
+- PR #9 (E2a, the broker core) squash-merged as `058c77b`. Both gates were green (876 tests,
+  the production-path `sys` test passing on the CI runner), and it was merged at the owner's
+  request.
+- E2b, design §2:
+  - **`cim.connections.daemon`**, `cim broker serve`:
+    - one daemon serves the broker on `$XDG_RUNTIME_DIR/cim/broker.sock` (folder 0700,
+      socket 0600); **every client's uid is checked with `SO_PEERCRED`**;
+    - JSON-RPC 2.0 over newline-delimited frames (4 MiB cap), with methods for the broker,
+      connections (list, status, connect, disconnect, review, approve), sessions, tools,
+      `log.anchor` and `events.subscribe` (a live event stream);
+    - sessions a client started end as `worker_lost` if it drops;
+    - anchors at every session end, every 10 minutes if the log grew, and at shutdown;
+    - a stale socket is cleaned up, and a live daemon is never displaced.
+  - **`cim.connections.client`:** `BrokerClient` for requests, and `events()` for the stream.
+  - **Broker:** sessions (`start_session` connects what a session needs; `end_session` forgets
+    its skill loads and disconnects what it opened unless `persist_after_session`), and
+    `subscribe()` (bounded; a slow subscriber is dropped, never blocking the broker).
+  - **CLI:** `cim broker serve | status | stop`. Start-up errors are reported in one line with
+    exit 2.
+  - Found and fixed:
+    - `broker.stop` cut off its own reply (it now stops after replying);
+    - start-up errors arrived wrapped in exception groups (the socket is now checked before
+      anything opens, and the CLI unwraps the rest);
+    - signal handlers only exist in the main thread.
+  - Tests: protocol errors, the uid check, a vanishing client, stale and live sockets, the
+    event stream, the CLI round trip, and a `sys` test of the production wiring (config files,
+    evidence key, sandboxed server, CLI `status`/`stop`, an anchor at shutdown).
+
+**Next**
+- PR-F `feat(broker): add auto-disconnect`: idle, consecutive errors and timeouts, crash
+  detection, rate and call budgets, timer and `list_changed` re-checks, a disconnect on
+  tool-not-allowed.
