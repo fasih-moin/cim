@@ -67,7 +67,7 @@ A worker model reaches MCP servers and Agent Skills **only through the CIM broke
 | #18 | docs(phase2): add the live test report |
 
 **Quality at handoff:**
-- 1006 tests (`pytest -m "not lab"`), about 92.6% coverage, mypy strict;
+- 1007 tests (`pytest -m "not lab" --cov=cim`), about 92.6% coverage, mypy strict;
 - both CI gates green on every PR;
 - gitleaks clean over the whole history;
 - every bug found and fixed along the way is recorded in `docs/phase2/PROGRESS.md`.
