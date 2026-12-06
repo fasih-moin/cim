@@ -558,3 +558,41 @@ Newest entry last. Each entry: date, milestone, then done / in progress / blocke
   - Registering it with Claude Code changes the owner's Claude Code settings, so the owner
     runs that step or approves it.
   - The `cim worker run` live run is marked pending API credits.
+
+## 2026-12-07: PR #15 merged; 3d live tests started; a fix the live tests found
+
+**Done**
+- PR #15 (PR-J, `cim broker mcp`) squash-merged as `a0bd5f6` at the owner's request, with
+  both gates green (991 tests).
+- **3d setup** (`~/cim-live`, outside the repo):
+  - **Servers:** the official Python reference MCP servers `mcp-server-time`,
+    `mcp-server-git` and `mcp-server-fetch`, all 2026.12.5 on MCP SDK 2.3.0, installed into
+    their own venv.
+  - **Skills:** two Phase 1 skills.
+  - **Attackers:** a frozen copy of the malicious test server, for the attack scenarios.
+  - **Broker:** a production `cim broker serve`.
+- **Approval, live:** all five honest connections went first connect → quarantine → review
+  (0 findings) → approve.
+- **Allow-list, live:** the git server's write tools were removed with
+  `cim connections remove/add --tool ...`. It reconnected on its existing pin, exposing only
+  its 7 read-only tools.
+- **Scenario 1, live:** Claude Code (headless) used only CIM.
+  - Setup: `claude -p` with `--mcp-config ... --strict-mcp-config --tools "" --allowedTools
+    mcp__cim`, model `claude-sonnet-5-5`, and **no change to the owner's Claude Code
+    settings**.
+  - It was offered exactly CIM's 15 tools and nothing else, and made 6 calls (time ×2, git
+    log, skill load and run, fetch). Every call was logged with matching ids, and all four
+    answers were correct.
+- **Found by the live test, and fixed:**
+  - **The bug:** Claude Code's session was logged as `worker_lost`, not `completed`.
+  - **The cause:** Claude Code stops its stdio MCP servers with **SIGINT** as it exits. The
+    facade had no handler, so it died before ending its session. Ctrl-C (also SIGINT) even
+    hung, because the SDK reads stdin in a thread that cannot be cancelled.
+  - **The fix:** on SIGINT or SIGTERM, the facade ends its session (`completed`, the signal
+    named in the detail), then exits at once.
+  - **Tests:** a regression test for both signals; confirmed live with Claude Code.
+
+**Next**
+- The attack scenarios live: a poisoned definition, a rug pull, injected and credential-bearing
+  results, a crash, a skill edited mid-session, log tampering, and the sandbox's read access.
+- Then `docs/phase2/LIVE_TEST_REPORT.md`.
