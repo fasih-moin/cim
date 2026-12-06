@@ -20,6 +20,8 @@ from anyio.streams.buffered import BufferedByteReceiveStream
 
 from cim.connections.daemon import MAX_FRAME
 
+CLOSED = "the broker daemon closed the connection"
+
 
 class BrokerClientError(RuntimeError):
     """The daemon answered with an error, or could not be reached."""
@@ -50,7 +52,10 @@ class BrokerClient:
     async def request(self, method: str, params: dict[str, Any] | None = None) -> Any:
         rid = next(self._ids)
         message = {"jsonrpc": "2.0", "id": rid, "method": method, "params": params or {}}
-        await self._stream.send((json.dumps(message) + "\n").encode("utf-8"))
+        try:
+            await self._stream.send((json.dumps(message) + "\n").encode("utf-8"))
+        except (anyio.BrokenResourceError, anyio.ClosedResourceError):
+            raise BrokerClientError(-1, CLOSED) from None
         reply = await _read(self._reader)
         if "error" in reply:
             error = reply["error"]
@@ -75,7 +80,7 @@ async def _read(reader: BufferedByteReceiveStream) -> dict[str, Any]:
     try:
         line = await reader.receive_until(b"\n", MAX_FRAME)
     except (anyio.EndOfStream, anyio.IncompleteRead, anyio.BrokenResourceError):
-        raise BrokerClientError(-1, "the broker daemon closed the connection") from None
+        raise BrokerClientError(-1, CLOSED) from None
     found = json.loads(line)
     if not isinstance(found, dict):
         raise BrokerClientError(-1, "the broker daemon sent something that is not a message")
