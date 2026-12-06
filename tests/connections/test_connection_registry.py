@@ -286,3 +286,31 @@ def test_in_memory_log_appends_in_order_and_iterates_a_snapshot() -> None:
     log.append(second)
     assert list(snapshot) == [first]
     assert list(log) == [first, second]
+
+
+def test_evidence_events_change_nothing_and_worker_events_are_skipped() -> None:
+    from cim.connections.events import (
+        Discovered,
+        IntegrityChecked,
+        PolicyViolation,
+        ProcessExited,
+        ProcessStarted,
+        WorkerTurn,
+    )
+
+    connected_state = _state(Status.CONNECTED)
+    for event in [
+        ProcessStarted(connection=CID, unit="cim-mcp-fs-inv"),
+        ProcessExited(connection=CID, exit_code=0),
+        Discovered(connection=CID, era="modern", manifest_hash=PIN),
+        IntegrityChecked(connection=CID, trigger="timer", manifest_hash=PIN, ok=True),
+        PolicyViolation(connection=CID, rule="tool_not_allowed", action="refused"),
+    ]:
+        assert transition(connected_state, _rec(event)) == connected_state
+    worker = WorkerTurn(
+        session="w", turn=1, model="m", stop_reason="end_turn", input_tokens=1, output_tokens=1
+    )
+    registry = Registry(CONFIG)
+    assert registry.apply(_rec(worker)) is None
+    with pytest.raises(TransitionError, match="applied to"):
+        transition(connected_state, _rec(worker))

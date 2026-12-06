@@ -335,8 +335,10 @@ All Phase 2 events use the Phase 1 envelope and store, with one **contract chang
 (envelope v1.2): a new kind `broker`**.
 - The store's `_KINDS` gains `broker`. The v2 record-hash formula is unchanged (the kind is
   already in it), so old stores still verify.
-- Artefacts: MCP connections are `mcp_server`, MCP calls are `mcp_tool`, skill connections and
-  calls are `skill`, and worker events are `monitor` with `component = "worker"`.
+- Artefacts: all of a connection's events, its calls included, sit under its `mcp_server` or
+  `skill` artefact (origin `broker`; the tool is named in the payload). Worker events are
+  under `monitor` with `component = "worker"`. Implemented in E1: one artefact row per
+  connection, not one per tool. The design first had calls under `mcp_tool`.
 - The payload is a pydantic discriminated union on `event`:
 
 | `event` | Key fields |

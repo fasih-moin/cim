@@ -10,6 +10,7 @@ other's commands to add its own.
   command line.
 - MCP, from `cim.mcp.cli`: `proxy`, `http-gateway`.
 - Skills, from `cim.skills.cli`: `cim skills ...` (corpus, observe, exec, attack, board, ...).
+- Phase 2 connections, from `cim.connections.cli`: `cim log verify | anchor`.
 
 Settings come from `cim.toml` (`cim.common.config`): flag > environment > file > default. Every
 command that worked before keeps working with the same flags and the same output.
@@ -39,6 +40,7 @@ from cim.common import watchdog
 from cim.common.config import CimConfig, ConfigError, load_config, starter_toml
 from cim.common.runtime import read_watch_state
 from cim.common.store import BaselineStore
+from cim.connections import cli as connections_cli
 from cim.dashboard.board import read_board, store_fault
 from cim.dashboard.page import render_page
 from cim.dashboard.serve import make_server
@@ -86,6 +88,7 @@ def main() -> None:
 
 mcp_cli.register(app)
 skills_cli.register(app)
+connections_cli.register(app)
 
 
 def _settings(path: Path | None) -> CimConfig:
@@ -315,6 +318,7 @@ class EventKind(StrEnum):
     integrity = "integrity"
     behaviour = "behaviour"
     alert = "alert"
+    broker = "broker"
 
 
 @app.command("events")

@@ -230,3 +230,44 @@ Newest entry last. Each entry: date, milestone, then done / in progress / blocke
   - redaction and HMAC content hashes, anchors and `cim log verify`;
   - the broker daemon and socket API, the call path, policy and content rules;
   - pin re-checks, quarantine and approval.
+
+## 2026-12-06: PR #7 merged; PR-E split, E1 the hash-chained event log
+
+**Done**
+- PR #7 (PR-D, the skills adapter) squash-merged as `f78d82e`, both gates green (792 tests in
+  CI), at the owner's request.
+- PR-E is split in two: **E1, the event log** (this PR) and **E2, the broker daemon** (next).
+- E1, design §5.2 and §5.3:
+  - **Envelope v1.2**, kind `broker`. A connection's events sit under its `mcp_server` or
+    `skill` artefact, worker events under `monitor`/`worker`. The record hash formula is
+    unchanged, so old stores still verify. All 572 Phase 1 tests pass unchanged.
+  - **`cim.connections.events`:** every design §5.2 event (lifecycle, discovery, integrity,
+    calls, policy, worker turns), each with the optional `content` block. The registry
+    treats evidence-only events as no change and skips worker events.
+  - **`cim.connections.redact`:** by key inside free-form trees only (`args`, `result`), by
+    pattern (private keys, Anthropic/OpenAI/GitHub/AWS/Slack/Google keys, JWT, bearer) and by
+    resolved secret value everywhere. Caps: 2 KiB per string, 100 items, depth 24.
+  - **`cim.connections.evidence`:** HMAC-SHA256 over the full payload (decision D3). The key
+    is at `~/.config/cim/evidence.key` (0600, refused if others can read it). The key is not
+    needed to verify the chain.
+  - **`cim.connections.eventlog`:**
+    - `EventLog.append`: HMAC, redact, cap at 32 KiB (free-form fields first, then lists),
+      validate as an event and through the envelope, then append to the Phase 1 chain.
+    - `records()` for registry replay.
+    - Anchors outside the store (`~/.local/state/cim/anchors.jsonl`) and `verify_log`
+      (chain, broker payloads, anchors).
+  - **`cim log verify | anchor`** (`cim.connections.cli`, mounted like the Phase 1 sides).
+    `--anchored-as` checks a copy against the original's anchors. `cim events --kind broker`
+    words broker records.
+  - Tested: edits, deletions, time changes, a cut tail and a rebuilt store are all caught
+    (Phase 1 `verify-chain` alone passes a cut tail; the anchors catch it). Broker records
+    that skipped the event log are flagged.
+  - Design note: calls sit under the connection's artefact, not `mcp_tool` (design §5.2
+    updated).
+
+**Next**
+- E2 `feat(broker): add the broker daemon`:
+  - the socket API, tool naming and exposure;
+  - the call path (allow-list, schema validation, pin re-check);
+  - content rules, quarantine and approval;
+  - auto-anchoring at session end.

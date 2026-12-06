@@ -33,7 +33,7 @@ from cim.common.schema.canonical import canonical_json
 _TS = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 _TS_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 BUSY_TIMEOUT_S = 30.0  # how long one writer waits for another before giving up
-_KINDS = frozenset({"artefact", "integrity", "behaviour", "alert"})
+_KINDS = frozenset({"artefact", "integrity", "behaviour", "alert", "broker"})  # broker: v1.2
 
 _DDL = (
     """
@@ -238,6 +238,13 @@ class BaselineStore:
         if cursor.lastrowid is None:
             raise RuntimeError("SQLite did not assign a record id")
         return int(cursor.lastrowid)
+
+    def record_hash(self, record_id: int) -> str | None:
+        """The stored hash of one record, or None if there is no such record. Read-only."""
+        row = self._conn.execute(
+            "SELECT record_hash FROM record WHERE id = ?", (record_id,)
+        ).fetchone()
+        return None if row is None else str(row["record_hash"])
 
     def verify_chain(self) -> ChainStatus:
         """Recompute every record hash. An edited or deleted historical row fails."""
