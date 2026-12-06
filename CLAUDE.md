@@ -75,7 +75,10 @@ python scripts/gen_directory.py && git diff --exit-code -- DIRECTORY.md
 - CI stays offline: no live MCP servers, no network services, no API keys. Integration tests
   use local fake servers. Live tests are run by hand and reported in
   `docs/phase2/LIVE_TEST_REPORT.md`.
-- Pre-commit runs ruff, ruff-format and gitleaks on each commit.
+- Pre-commit runs the **locked** ruff (from `uv.lock`, through `uv run`) with exactly CI's
+  `ruff check .` and `ruff format --check .`, plus gitleaks, on each commit. The hooks only check;
+  fix with `ruff check --fix .` and `ruff format .`. Ruff also formats Python code blocks in
+  Markdown files, so run the full gate on docs-only changes too.
 
 CI jobs (required in the `main` ruleset): **`push-gate`** (every push) and **`merge-gate`**
 (every PR to `main`).
