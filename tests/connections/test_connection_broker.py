@@ -298,7 +298,14 @@ def test_refusals(tmp_path: Path) -> None:
             await _approved(b)
             unknown = await b.call("mcp__fs__nope", {}, session="s")
             assert unknown.refused == "tool_not_allowed"
-            assert _events(b, PolicyViolation)[-1].rule == "tool_not_allowed"
+            assert unknown.text.endswith(
+                "CIM disconnected fs (tool_not_allowed): its tools are no longer available."
+            )
+            violation = _events(b, PolicyViolation)[-1]
+            assert (violation.rule, violation.action) == ("tool_not_allowed", "disconnected")
+            state = b.state("fs")
+            assert (state.status, state.status_reason) == (Status.DISCONNECTED, "tool_not_allowed")
+            assert (await b.connect("fs")).status is Status.CONNECTED  # the pin still holds
             wrong = await b.call("mcp__fs__echo", {"text": 5}, session="s")
             assert wrong.refused == "invalid_arguments" and "text" in wrong.text
             stranger = await b.call("mcp__ghost__echo", {}, session="s")
