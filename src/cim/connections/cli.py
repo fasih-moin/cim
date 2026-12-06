@@ -1,7 +1,11 @@
 """Phase 2 commands, mounted on `cim` by `register` (as `cim.mcp.cli` and `cim.skills.cli` are).
 
-`cim log verify | anchor`: check the hash-chained event log, and write its tip outside the
-store. The broker, worker and connections commands join this module in later PRs.
+- `cim log verify | anchor`: check the hash-chained event log, and write its tip outside the
+  store.
+- `cim broker serve | status | stop`: run the broker daemon in the foreground, ask it how it
+  is, stop it.
+
+The connections and worker commands join this module in later PRs.
 """
 
 from __future__ import annotations
@@ -9,10 +13,15 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Annotated
 
+import anyio
 import typer
 
 from cim.common.config import ConfigError, load_config
+from cim.connections.client import BrokerClient, BrokerClientError
+from cim.connections.config import ConnectionsError
+from cim.connections.daemon import DaemonError, default_socket_path, serve
 from cim.connections.eventlog import EventLogError, default_anchors_path, verify_log, write_anchor
+from cim.connections.evidence import EvidenceKeyError
 
 log_app = typer.Typer(
     name="log",
@@ -106,6 +115,115 @@ def anchor(
     typer.echo(f"log anchor: {written.count} records, tip={written.tip} -> {anchors_path}")
 
 
+broker_app = typer.Typer(
+    name="broker",
+    help="The broker daemon: the only path from a worker model to MCP servers and skills.",
+    no_args_is_help=True,
+)
+SocketOption = Annotated[
+    Path | None,
+    typer.Option(
+        "--socket",
+        help="Daemon socket (default: $CIM_BROKER_SOCKET, then $XDG_RUNTIME_DIR/cim/broker.sock)",
+    ),
+]
+
+
+def _socket(socket: Path | None, command: str) -> Path:
+    try:
+        return socket or default_socket_path()
+    except DaemonError as exc:
+        typer.echo(f"broker {command}: {exc}", err=True)
+        raise typer.Exit(code=2) from None
+
+
+@broker_app.command("serve")
+def broker_serve(
+    config_path: ConfigOption = None,
+    socket: SocketOption = None,
+    anchors: AnchorsOption = None,
+) -> None:
+    """Run the broker daemon in the foreground until Ctrl-C, SIGTERM or `cim broker stop`."""
+    path = _socket(socket, "serve")
+    try:
+        config = load_config(config_path)
+    except ConfigError as exc:
+        typer.echo(f"broker serve: {exc}", err=True)
+        raise typer.Exit(code=2) from None
+
+    async def run() -> None:
+        ready = anyio.Event()
+
+        async def announce() -> None:
+            await ready.wait()
+            typer.echo(f"broker: serving on {path} (store {config.store_path})")
+
+        async with anyio.create_task_group() as group:
+            group.start_soon(announce)
+            await serve(config, socket_path=path, anchors_path=anchors, ready=ready)
+            group.cancel_scope.cancel()
+
+    try:
+        anyio.run(run)
+    except Exception as exc:  # task groups wrap what serve raised
+        known = _known_error(exc)
+        if known is None:
+            raise
+        typer.echo(f"broker serve: {known}", err=True)
+        raise typer.Exit(code=2) from None
+    typer.echo("broker: stopped")
+
+
+_START_ERRORS = (DaemonError, ConnectionsError, EvidenceKeyError, EventLogError)
+
+
+def _known_error(exc: BaseException) -> BaseException | None:
+    """A start-up error the owner can act on, found inside any exception groups."""
+    if isinstance(exc, _START_ERRORS):
+        return exc
+    if isinstance(exc, BaseExceptionGroup):
+        for inner in exc.exceptions:
+            found = _known_error(inner)
+            if found is not None:
+                return found
+    return None
+
+
+async def _ask(path: Path, method: str) -> object:
+    async with BrokerClient.connect(path) as client:
+        return await client.request(method)
+
+
+@broker_app.command("status")
+def broker_status(socket: SocketOption = None) -> None:
+    """Ask the running daemon how it is. Exit 1 if none answers."""
+    path = _socket(socket, "status")
+    try:
+        found = anyio.run(_ask, path, "broker.status")
+    except BrokerClientError as exc:
+        typer.echo(f"broker status: {exc}")
+        raise typer.Exit(code=1) from None
+    assert isinstance(found, dict)
+    counts = ", ".join(f"{n} {s}" for s, n in sorted(found["connections"].items())) or "none"
+    typer.echo(
+        f"broker: running (pid {found['pid']}) on {found['socket']}; store {found['store']}; "
+        f"connections: {counts}; sessions: {found['sessions']}"
+    )
+
+
+@broker_app.command("stop")
+def broker_stop(socket: SocketOption = None) -> None:
+    """Stop the running daemon: every connection is closed and the log is anchored."""
+    path = _socket(socket, "stop")
+    try:
+        anyio.run(_ask, path, "broker.stop")
+    except BrokerClientError as exc:
+        typer.echo(f"broker stop: {exc}")
+        raise typer.Exit(code=1) from None
+    typer.echo("broker: stopping")
+
+
 def register(app: typer.Typer) -> None:
     """Add the Phase 2 commands to the shared `cim` app."""
     app.add_typer(log_app, name="log")
+    app.add_typer(broker_app, name="broker")
