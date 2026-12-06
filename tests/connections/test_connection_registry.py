@@ -182,6 +182,23 @@ def test_counters_and_activity() -> None:
     assert state.last_activity == _ts(8)
 
 
+def test_a_call_refused_for_invalid_arguments_counts_as_an_error() -> None:
+    state = transition(_state(Status.CONNECTING), _rec(connected()))
+    bad = CallRefused(connection=CID, call_id="1", tool="read", reason="invalid_arguments")
+    state = transition(state, _rec(bad))
+    assert (state.refused, state.errors, state.consecutive_errors, state.total_errors) == (
+        1,
+        1,
+        1,
+        1,
+    )
+    other = CallRefused(connection=CID, call_id="2", tool="read", reason="rate_limit")
+    state = transition(state, _rec(other))
+    assert (state.refused, state.errors, state.consecutive_errors) == (2, 1, 1)
+    closed = transition(_state(Status.DISCONNECTED), _rec(bad))
+    assert (closed.refused, closed.errors, closed.consecutive_errors) == (1, 0, 0)
+
+
 def test_consecutive_errors_reset_on_success_and_on_reconnect() -> None:
     state = transition(_state(Status.CONNECTING), _rec(connected()))
     for n in range(2):

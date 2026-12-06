@@ -7,7 +7,8 @@ its events (`Registry.replay`), then applies each new event as it records it (`R
 `transition()` is the state machine as a pure function. An event the machine does not allow
 from the current state raises `TransitionError`. That is a broker bug, never a reason to guess.
 Call outcomes after a disconnect (a reply racing the disconnect) are counted in the lifetime
-totals and change nothing else.
+totals and change nothing else. A call refused for invalid arguments counts as an error
+(design §4.6), so a worker that keeps sending bad arguments runs into `max_consecutive_errors`.
 """
 
 from __future__ import annotations
@@ -165,6 +166,15 @@ def transition(state: ConnectionState, record: EventRecord) -> ConnectionState:
                 )
             return replace(state, consecutive_errors=0, last_activity=ts)
         case CallRefused():
+            if event.reason == "invalid_arguments" and status is Status.CONNECTED:
+                return replace(  # the worker's own mistake: refused, and it counts as an error
+                    state,
+                    refused=state.refused + 1,
+                    errors=state.errors + 1,
+                    consecutive_errors=state.consecutive_errors + 1,
+                    total_errors=state.total_errors + 1,
+                    last_activity=ts,
+                )
             return replace(state, refused=state.refused + 1, last_activity=ts)
     raise TransitionError(f"unhandled event {event!r}")  # pragma: no cover - exhaustive match
 
