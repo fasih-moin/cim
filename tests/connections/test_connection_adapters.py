@@ -100,6 +100,52 @@ def test_a_crash_is_a_lost_connection() -> None:
     _run(body)
 
 
+@pytest.mark.parametrize(
+    ("flags", "announces", "listening"),
+    [
+        (("--list-changed",), True, True),  # 2026-07-28: changes come on a listen stream
+        (("--era", "legacy", "--list-changed"), True, False),  # legacy: sent unasked
+        (("--list-changed", "--refuse-listen"), True, False),  # advertised, then refused
+        ((), False, False),  # not advertised: not asked
+    ],
+)
+def test_watching_asks_for_change_announcements_where_it_can(
+    flags: tuple[str, ...], announces: bool, listening: bool
+) -> None:
+    async def body() -> None:
+        async with _adapter(*flags, "--drift-after", "1") as a:
+            assert a.announces_changes is announces
+            async with a.watching():
+                assert a.listening is listening
+                await a.call("echo", {"text": "x"}, timeout_s=5)  # drifts
+                if announces and (listening or "legacy" in flags):
+                    with anyio.fail_after(5):
+                        while not a.take_list_changed():
+                            await anyio.sleep(0.02)
+                    assert not a.take_list_changed()  # taken once
+                else:
+                    await anyio.sleep(0.2)
+                    assert not a.take_list_changed()
+                assert (await a.call("echo", {"text": "y"}, timeout_s=5)).failure is None
+            assert not a.listening
+
+    _run(body)
+
+
+def test_a_definition_read_after_the_server_exited_is_an_adapter_error() -> None:
+    async def body() -> None:
+        async with _adapter("--exit-after", "1") as a:
+            await a.definition()  # as the broker does: else the SDK lists tools after the call
+            assert (await a.call("echo", {"text": "bye"}, timeout_s=5)).failure is None
+            with anyio.fail_after(5):
+                while a.alive:
+                    await anyio.sleep(0.02)
+            with pytest.raises(AdapterError, match="server/discover failed"):
+                await a.definition()
+
+    _run(body)
+
+
 def test_every_page_is_fetched_and_paging_is_bounded() -> None:
     async def body() -> None:
         async with _adapter("--tools", "40", "--page-size", "7") as a:

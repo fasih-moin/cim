@@ -112,3 +112,44 @@ def test_production_path_end_to_end(tmp_path: Path) -> None:
         assert SECRET.encode() not in part.read_bytes(), part.name
     assert verify_log(db).ok
     shutil.rmtree(runtime, ignore_errors=True)
+
+
+def test_a_sandboxed_server_that_dies_is_found_and_its_scope_is_gone(tmp_path: Path) -> None:
+    command = [sys.executable, FAKE, "--exit-after", "1"]
+    config = parse_connections(
+        {"connection": [{"id": "fs", "type": "mcp-stdio", "command": command}]}
+    )
+    db = tmp_path / "store.sqlite"
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or tmp_path) / f"cim-test-{os.getpid()}-dies"
+    adapters = LocalAdapters(store=db, source=SecretSource(env={}), runtime_dir=runtime)
+    units: list[str] = []
+
+    async def body() -> None:
+        with BaselineStore(db) as store:
+            log = EventLog(
+                store,
+                key=b"k" * 32,
+                artefact_type=lambda cid: "mcp_server",
+                secrets=adapters.secrets,
+            )
+            async with Broker.running(config, log, adapters, watch_interval_s=0.1) as b:
+                await b.connect("fs")
+                review = await b.review("fs")
+                assert (await b.approve("fs", review.manifest_hash)).status is Status.CONNECTED
+                started = [r.event for r in log.records() if isinstance(r.event, ProcessStarted)]
+                unit = started[-1].unit
+                assert unit is not None
+                units.append(unit)
+                assert not (await b.call("mcp__fs__echo", {"text": "last"}, session="s")).is_error
+                with anyio.fail_after(20):  # the watchdog finds it; nobody calls
+                    while b.state("fs").status is Status.CONNECTED:
+                        await anyio.sleep(0.05)
+                state = b.state("fs")
+                assert (state.status, state.status_reason) == (Status.ERROR, "server_crashed")
+                kinds = [r.event.event for r in log.records()]
+                assert kinds[-2:] == ["connection.disconnected", "connection.process_exited"]
+
+    anyio.run(body)
+    assert scope_cgroup(units[0]) is None
+    assert verify_log(db).ok
+    shutil.rmtree(runtime, ignore_errors=True)

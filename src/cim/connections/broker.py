@@ -1,6 +1,6 @@
 """The broker core: the only path from a worker model to MCP servers and skills (design §4).
 
-In-process here. E2b serves it on a Unix socket and PR-F adds the auto-disconnect watchdog.
+In-process here; `cim.connections.daemon` serves it on a Unix socket.
 Everything it does is a broker event in the hash-chained log (`cim.connections.eventlog`). Each
 step is checked against the state machine *before* it is logged, so the log and the registry
 never disagree (`_record`).
@@ -24,19 +24,29 @@ is then too long, two names that then collide, or a tool whose input schema is n
 is not exposed; `connection.discovered` lists them with the reason. A connection's `tools`
 allow-list hides the rest.
 
-**Calls** (`call`), in order:
+**Calls** (`call`), in order (design §4.6):
 1. resolve the name;
-2. the connection must be connected, and the tool exposed;
-3. validate the arguments against the pinned input schema;
-4. re-check the pin (`recheck = "every_call"`); a drift quarantines and refuses;
-5. log the request;
-6. call;
-7. scan the result: credentials are redacted from what the model gets, and other findings
+2. the connection must be connected, and the tool exposed (else refused, and disconnected);
+3. the rate and the session's call budget (else refused, and disconnected);
+4. validate the arguments against the pinned input schema (refused, and counted as an error);
+5. re-check the pin (`recheck = "every_call"`); a drift quarantines and refuses;
+6. log the request;
+7. call;
+8. scan the result: credentials are redacted from what the model gets, and other findings
    withhold the result (and quarantine, by policy);
-8. log the response;
-9. return the text, tagged `<tool-output ... trust="untrusted">`.
+9. log the response;
+10. return the text, tagged `<tool-output ... trust="untrusted">`.
 
 A failure inside the broker refuses the call: it fails closed.
+
+**Auto-disconnect** (design §6). The call path enforces the tool allow-list, the rate, the
+budget, `max_consecutive_errors` and a server lost mid-call. A watchdog task looks at every
+open connection each `WATCH_INTERVAL_S` on the broker's monotonic clock (`watch`): a server
+whose transport ended (`server_crashed` for stdio; `server_unreachable` for HTTP, whose
+transport ends at its first failed request), the idle timeout, a `list_changed` announcement,
+and the timed re-check. A definition that can no longer be read is quarantined like a drift:
+the pin cannot be shown to hold. Every disconnect records the counters and thresholds in
+force, then `connection.process_exited` once the server is gone.
 """
 
 from __future__ import annotations
@@ -45,10 +55,11 @@ import json
 import os
 import re
 import tempfile
+import time
 import uuid
 from collections.abc import AsyncIterator, Iterable, Mapping
-from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from contextlib import asynccontextmanager, nullcontext
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
@@ -81,6 +92,7 @@ from cim.connections.events import (
     Discovered,
     EventRecord,
     IntegrityChecked,
+    IntegrityTrigger,
     PolicyViolation,
     ProcessExited,
     ProcessStarted,
@@ -109,6 +121,7 @@ from cim.connections.skills import (
     SkillError,
     read_skill,
 )
+from cim.connections.watchdog import WATCH_INTERVAL_S, Clock, Meter
 
 TOOL_NAME = re.compile(r"^[a-zA-Z0-9_-]{1,128}$")
 UNSAFE = re.compile(r"[^a-zA-Z0-9_-]")
@@ -241,6 +254,14 @@ class _Live:
     plan: LaunchPlan | None
     exposed: dict[str, ExposedTool]
     holder: _Holder | None = None
+    meter: Meter = field(default_factory=lambda: Meter.start(0.0))  # reset when connected
+
+    @property
+    def gone(self) -> bool:
+        """The MCP server's transport ended: it exited, or the HTTP endpoint went away."""
+        if not isinstance(self.adapter, McpAdapter):
+            return False
+        return not self.adapter.alive or (self.holder is not None and self.holder.done.is_set())
 
 
 @dataclass
@@ -257,9 +278,16 @@ class Broker:
     """Use `Broker.open(...)`; call `close()` when done (or `async with`)."""
 
     def __init__(
-        self, config: ConnectionsFile, log: EventLog, adapters: Adapters, group: TaskGroup
+        self,
+        config: ConnectionsFile,
+        log: EventLog,
+        adapters: Adapters,
+        group: TaskGroup,
+        *,
+        clock: Clock = time.monotonic,
     ) -> None:
         self._group = group
+        self._clock = clock
         self.config = config
         self.log = log
         self.adapters = adapters
@@ -269,22 +297,44 @@ class Broker:
         self._lock = anyio.Lock()
         self._subscribers: list[MemoryObjectSendStream[EventRecord]] = []
         self._sessions: dict[str, set[str]] = {}  # session -> connections it opened
+        self._budgets: dict[tuple[str, str], int] = {}  # (session, connection) -> calls admitted
 
     @classmethod
     @asynccontextmanager
     async def running(
-        cls, config: ConnectionsFile, log: EventLog, adapters: Adapters
+        cls,
+        config: ConnectionsFile,
+        log: EventLog,
+        adapters: Adapters,
+        *,
+        clock: Clock = time.monotonic,
+        watch_interval_s: float | None = WATCH_INTERVAL_S,
     ) -> AsyncIterator[Broker]:
-        """A broker for the length of the `async with`; everything it opened is closed after."""
+        """A broker for the length of the `async with`; everything it opened is closed after.
+
+        The watchdog runs every `watch_interval_s` on `clock`. Tests that drive time themselves
+        pass None and call `watch()`.
+        """
         async with anyio.create_task_group() as group:
-            broker = cls(config, log, adapters, group)
+            broker = cls(config, log, adapters, group, clock=clock)
             broker._replay()
+            watchdog = anyio.CancelScope()
+            if watch_interval_s is not None:
+                group.start_soon(broker._watch_forever, watchdog, watch_interval_s)
             try:
                 yield broker
             finally:
+                watchdog.cancel()
                 with anyio.CancelScope(shield=True):
                     await broker.close()
                 group.cancel_scope.cancel()  # any holder left (only after a fault) ends here
+
+    async def _watch_forever(self, scope: anyio.CancelScope, interval_s: float) -> None:
+        """A fault here ends the broker, which closes every connection: it fails closed."""
+        with scope:
+            while True:
+                await anyio.sleep(interval_s)
+                await self.watch()
 
     def _replay(self) -> None:
         """Replay the log. A connection the log left open has nothing running now: record that."""
@@ -303,13 +353,16 @@ class Broker:
                     )
                 )
 
-    async def _enter(self, adapter: McpAdapter) -> _Holder:
-        """Open `adapter` in its own task; raise what opening it raised."""
+    async def _enter(self, adapter: McpAdapter, *, watch: bool = True) -> _Holder:
+        """Open `adapter` in its own task; raise what opening it raised.
+
+        With `watch`, ask the server to announce tool-list changes while it is open.
+        """
         holder = _Holder()
 
         async def hold() -> None:
             try:
-                async with adapter:
+                async with adapter, adapter.watching() if watch else nullcontext():
                     holder.ready.set()
                     await holder.stop.wait()
             except Exception as exc:  # reported to the caller of _enter
@@ -327,7 +380,8 @@ class Broker:
     @staticmethod
     async def _exit(holder: _Holder) -> None:
         holder.stop.set()
-        await holder.done.wait()
+        with anyio.CancelScope(shield=True):  # a close always completes, even when cancelled
+            await holder.done.wait()
 
     async def close(self) -> None:
         """Disconnect everything still open, and end the event streams."""
@@ -388,6 +442,8 @@ class Broker:
     ) -> None:
         """End `session`: forget its skill loads; disconnect what it opened (unless persisted)."""
         opened = self._sessions.pop(session, set())
+        for key in [key for key in self._budgets if key[0] == session]:
+            del self._budgets[key]
         for live in self._live.values():
             if isinstance(live.adapter, SkillAdapter):
                 live.adapter.forget(session)
@@ -448,11 +504,46 @@ class Broker:
         """Close `cid` (if open) and record why."""
         self._connection(cid)
         async with self._lock:
+            return await self._drop(cid, reason, detail)
+
+    async def _drop(
+        self, cid: str, reason: DisconnectReason, detail: str, live: _Live | None = None
+    ) -> ConnectionState:
+        """Record why `cid` is disconnected, with the counters and thresholds, then stop it.
+
+        `connection.process_exited` follows once the server is gone. The lock is held.
+        """
+        if live is None:
             live = self._live.pop(cid, None)
-            if live is not None:
-                await self._close(cid, live)
-            self._record(Disconnected(connection=cid, reason=reason, detail=detail))
-            return self.registry.get(cid)
+        self._record(
+            Disconnected(
+                connection=cid,
+                reason=reason,
+                detail=detail,
+                counters=self._counters(cid, live),
+                thresholds=dict(self.config.thresholds(cid).model_dump()),
+            )
+        )
+        if live is not None:
+            await self._close(cid, live)
+        return self.registry.get(cid)
+
+    async def _lost(self, cid: str, detail: str) -> ConnectionState:
+        """The server went away: `error`, as `server_unreachable` (HTTP) or `server_crashed`."""
+        http = isinstance(self._connection(cid), McpHttpConnection)
+        return await self._drop(cid, "server_unreachable" if http else "server_crashed", detail)
+
+    def _counters(self, cid: str, live: _Live | None) -> dict[str, int]:
+        state = self.registry.get(cid)
+        counters = {
+            "calls": state.calls,
+            "errors": state.errors,
+            "consecutive_errors": state.consecutive_errors,
+            "refused": state.refused,
+        }
+        if live is not None and state.status is Status.CONNECTED:
+            counters |= live.meter.counters(self._clock())
+        return counters
 
     async def review(self, cid: str) -> Review:
         """Read `cid`'s definition now, for the owner to review. Logs what it read."""
@@ -468,7 +559,7 @@ class Broker:
             else:
                 opened = self.adapters.mcp(connection, self.config.thresholds(cid))
                 try:
-                    holder = await self._enter(opened.adapter)
+                    holder = await self._enter(opened.adapter, watch=False)
                 except AdapterError as exc:
                     raise BrokerError(f"review: cannot read {cid}: {exc}") from None
                 live = _Live(opened.adapter, opened.plan, {}, holder)
@@ -522,14 +613,12 @@ class Broker:
                 self._discovered(
                     cid, connection, digest, hashes, findings, unexposed, definition=definition
                 )
-        except (AdapterError, SandboxError, SecretError, SkillError, ManifestError) as exc:
-            if live is not None:
-                await self._close(cid, live)
-            self._record(Disconnected(connection=cid, reason="connect_failed", detail=str(exc)))
-            return self.registry.get(cid)
+        except (AdapterError, SandboxError, SecretError, SkillError, ManifestError, OSError) as exc:
+            return await self._drop(cid, "connect_failed", str(exc), live)
         assert live is not None
         pinned = self.registry.get(cid).pinned_manifest_hash
         if digest == pinned:
+            live.meter = Meter.start(self._clock())
             self._live[cid] = live
             self._record(Connected(connection=cid, manifest_hash=digest))
             return self.registry.get(cid)
@@ -659,6 +748,26 @@ class Broker:
                     names.add(tool.target)
         return names
 
+    # -------------------------------------------------------------------------- watchdog
+
+    async def watch(self) -> None:
+        """One watchdog pass over every open connection (design §6); the loop calls it."""
+        for cid in sorted(self._live):
+            async with self._lock:
+                live = self._live.get(cid)
+                if live is None or self.registry.get(cid).status is not Status.CONNECTED:
+                    continue  # closed, or changed state, while waiting for the lock
+                now = self._clock()
+                limits = self.config.thresholds(cid)
+                if live.gone:
+                    await self._lost(cid, "the server's transport ended while it was connected")
+                elif live.meter.idle(now, limits):
+                    await self._drop(cid, "idle_timeout", f"no call for {limits.idle_timeout_s} s")
+                elif isinstance(live.adapter, McpAdapter) and live.adapter.take_list_changed():
+                    await self._verify(cid, live, "list_changed")
+                elif live.meter.recheck_due(now, limits):
+                    await self._verify(cid, live, "timer")
+
     # ----------------------------------------------------------------------------- tools
 
     def tools(self) -> list[ExposedTool]:
@@ -687,7 +796,14 @@ class Broker:
             )
         async with self._lock:
             try:
-                return await self._call(cid, name, args, session, call_id)
+                result = await self._call(cid, name, args, session, call_id)
+                state = self.registry.get(cid)
+                limit = self.config.thresholds(cid).max_consecutive_errors
+                if state.status is Status.CONNECTED and state.consecutive_errors >= limit:
+                    detail = f"{state.consecutive_errors} failed calls in a row"
+                    await self._drop(cid, "consecutive_errors", detail)
+                    return _noted(result, cid, "consecutive_errors")
+                return result
             except Exception as exc:  # fail closed: a broker fault refuses the call
                 self._record(
                     CallError(
@@ -718,24 +834,53 @@ class Broker:
                 PolicyViolation(
                     connection=cid,
                     rule="tool_not_allowed",
-                    action="refused",
+                    action="disconnected",
                     detail=name,
                     call_id=call_id,
                 )
             )
-            return self._refuse(cid, call_id, target, "tool_not_allowed", f"{name} is not exposed")
+            detail = f"{name} is not exposed"
+            refused = self._refuse(cid, call_id, target, "tool_not_allowed", detail)
+            await self._drop(cid, "tool_not_allowed", f"the worker called {name}, not exposed")
+            return _noted(refused, cid, "tool_not_allowed")
+        thresholds = self.config.thresholds(cid)
+        budget = (session, cid)
+        limit = live.meter.admit(self._clock(), self._budgets.get(budget, 0), thresholds)
+        if limit is not None:
+            if limit == "rate_limit":
+                detail = f"more than {thresholds.calls_per_minute} calls in 60 s"
+            else:
+                detail = f"session {session} used its {thresholds.max_calls_per_session} calls"
+            self._record(
+                PolicyViolation(
+                    connection=cid,
+                    rule="rate_limit" if limit == "rate_limit" else "call_budget",
+                    action="disconnected",
+                    detail=detail,
+                    call_id=call_id,
+                )
+            )
+            refused = self._refuse(cid, call_id, tool.target, limit, detail)
+            await self._drop(cid, limit, detail)
+            return _noted(refused, cid, limit)
+        self._budgets[budget] = self._budgets.get(budget, 0) + 1
         problem = _invalid(tool.input_schema, args)
         if problem:
             return self._refuse(cid, call_id, tool.target, "invalid_arguments", problem)
-        thresholds = self.config.thresholds(cid)
-        if thresholds.recheck == "every_call" and not await self._recheck(cid, live):
-            return self._refuse(
-                cid,
-                call_id,
-                tool.target,
-                "definition_drift",
-                "the definition changed; the connection is quarantined",
+        if thresholds.recheck == "every_call" and not await self._verify(cid, live, "pre_call"):
+            after = self.registry.get(cid)
+            if after.status is Status.QUARANTINED:
+                return self._refuse(
+                    cid,
+                    call_id,
+                    tool.target,
+                    "definition_drift",
+                    "the definition changed or cannot be read; the connection is quarantined",
+                )
+            refused = self._refuse(
+                cid, call_id, tool.target, "not_connected", f"{cid} is {after.status.value}"
             )
+            return _noted(refused, cid, after.status_reason or after.status.value)
         self._record(
             CallRequest(
                 connection=cid, session=session, call_id=call_id, tool=tool.target, args=args
@@ -758,9 +903,15 @@ class Broker:
                     message=f"{outcome.failure}: {outcome.message}",
                 )
             )
-            return CallResult(
+            failed = CallResult(
                 call_id, _tag(cid, tool.target, f"The call failed: {outcome.failure}."), True
             )
+            if live.gone:
+                after = await self._lost(
+                    cid, f"the server went away during a call to {tool.target}"
+                )
+                return _noted(failed, cid, after.status_reason or "server_crashed")
+            return failed
         return await self._answer(
             cid,
             tool,
@@ -891,7 +1042,32 @@ class Broker:
         note = f"CIM withheld this result: it matched content rules ({rules})."
         return CallResult(call_id, _tag(cid, tool.target, note), True, withheld=True)
 
-    async def _recheck(self, cid: str, live: _Live) -> bool:
+    async def _verify(self, cid: str, live: _Live, trigger: IntegrityTrigger) -> bool:
+        """Re-check the pin now. False when `cid` is no longer connected afterwards.
+
+        A definition that cannot be read is quarantined like a drift (the pin cannot be shown
+        to hold), unless the server is gone, which is `_lost`.
+        """
+        live.meter.last_recheck = self._clock()
+        try:
+            return await self._recheck(cid, live, trigger)
+        except (AdapterError, SkillError, ManifestError, OSError) as exc:
+            if live.gone:
+                await self._lost(cid, f"the server went away during a {trigger} re-check")
+                return False
+            self._record(IntegrityChecked(connection=cid, trigger=trigger, ok=False))
+            self._live.pop(cid, None)
+            await self._close(cid, live)
+            self._record(
+                Quarantined(
+                    connection=cid,
+                    reason="definition_drift",
+                    detail=f"the definition could not be read ({trigger} re-check): {exc}",
+                )
+            )
+            return False
+
+    async def _recheck(self, cid: str, live: _Live, trigger: IntegrityTrigger) -> bool:
         """Compare the definition now with the pin; quarantine on drift."""
         connection = self._connection(cid)
         pinned = self.registry.get(cid).pinned_manifest_hash
@@ -903,9 +1079,7 @@ class Broker:
             definition = await live.adapter.definition()
             digest, hashes, _findings, _manifest = self._mcp_facts(cid, connection, definition)
         ok = digest == pinned
-        self._record(
-            IntegrityChecked(connection=cid, trigger="pre_call", manifest_hash=digest, ok=ok)
-        )
+        self._record(IntegrityChecked(connection=cid, trigger=trigger, manifest_hash=digest, ok=ok))
         if ok:
             return True
         self._seen[(cid, digest)] = hashes
@@ -916,7 +1090,7 @@ class Broker:
                 connection=cid,
                 reason="definition_drift",
                 manifest_hash=digest,
-                detail="the definition changed while connected",
+                detail=f"the definition changed while connected ({trigger} re-check)",
                 diff=self._diff(cid, pinned, digest, hashes),
             )
         )
@@ -934,6 +1108,12 @@ class Broker:
 
 
 # --------------------------------------------------------------------------------- helpers
+
+
+def _noted(result: CallResult, cid: str, reason: str) -> CallResult:
+    """`result`, plus CIM's own line (outside the untrusted fence) that `cid` is now closed."""
+    note = f"\nCIM disconnected {cid} ({reason}): its tools are no longer available."
+    return replace(result, text=result.text + note)
 
 
 def _owner(name: str) -> str | None:
