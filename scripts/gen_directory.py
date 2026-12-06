@@ -16,8 +16,9 @@ TOP_FOLDERS = [
     ("src/cim/skills/", "[F] Skills-side sole territory"),
     (
         "src/cim/connections/",
-        "[F] Phase 2 connections: connections.toml, secrets, broker events, registry",
+        "[F] Phase 2 connections: registry, MCP and skill adapters, broker daemon, event log",
     ),
+    ("src/cim/worker/", "[F] Phase 2 worker: the Claude model's tool loop, through the broker"),
     ("src/cim/dashboard/", "[H leads] review UI"),
     ("src/cim/correlation/", "[H leads] correlation engine (FYP II placeholder)"),
     ("src/cim/scanners/", "mcp/ [H], skills/ [F] (FYP II placeholders)"),

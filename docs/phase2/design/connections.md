@@ -494,6 +494,27 @@ cim log verify [--store P] [--anchors F] / cim log anchor [--to PATH]
 - **CI:** a `ModelClient` protocol with two implementations: `AnthropicModelClient` and
   `ScriptedModelClient` (a deterministic script of `tool_use` turns). CI never calls the API.
 
+**As built (PR-G, `cim.worker`):**
+- **One store writer.** The worker reaches the broker only over the socket, and the broker
+  records the worker's events. `sessions.start` takes the model, effort and task;
+  `sessions.turn` logs one turn; `sessions.end` takes the outcome.
+- **Tools.** The tool list is the tools of the session's named connections, or every exposed
+  tool when none is named. It is listed once, at the start (D10).
+- **Unusable connections.** If a named connection is not `connected` after `sessions.start`
+  (it awaits approval, drifted, or failed), the task ends as `error` before the model is asked
+  anything.
+- **CIM's notices.** A disconnect the broker made during a call comes back as a separate
+  `notice` on the call result, not in its text. The worker sends all of a turn's notices as one
+  mid-conversation system message after the tool results, never inside a `tool_result`.
+- **Token budget.** Input tokens (new, written to the cache, or read from it) plus output
+  tokens, summed over the turns. Each turn counts the attempt that produced its reply.
+- **Replies are sent back unchanged.** After a fallback inside a reply, only the text and
+  `fallback` blocks before the last boundary are kept. A non-streamed reply leaves the declined
+  part out anyway.
+- **No credentials.** The first turn fails with a one-line error naming `ant auth login` and
+  `ANTHROPIC_API_KEY`, and the session ends as `error`.
+- **`cim worker run`** comes with the CLI (PR-H).
+
 ## 9. Threat model (short)
 
 | Threat | Example | Controls | Residual risk |

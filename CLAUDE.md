@@ -30,6 +30,9 @@ src/cim/            Python package (src layout), entry point `cim = cim.cli:app`
   mcp/              MCP side: stdio capture proxy, HTTP gateway, inventory, drift
   skills/           skills side: runner, per-invocation systemd scopes (scoped.py),
                     execute, collector, watcher
+  connections/      Phase 2: connections.toml, registry, MCP and skill adapters, sandbox,
+                    the broker and its daemon (`cim broker serve`), event log, auto-disconnect
+  worker/           Phase 2: the worker model's tool loop (Claude), only through the broker
   dashboard/        local HTML dashboard (`cim dashboard`, read-only unless --demo)
   adjudicator/, attestation/, correlation/, scanners/   FYP II placeholders
 tests/              common/, mcp/, skills/ unit tests; sys/ system tests; lab tests need VMs

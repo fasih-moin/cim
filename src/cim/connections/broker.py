@@ -100,6 +100,10 @@ from cim.connections.events import (
     RefusalReason,
     Sandbox,
     ToolHash,
+    WorkerEndReason,
+    WorkerSessionEnded,
+    WorkerSessionStarted,
+    WorkerTurn,
 )
 from cim.connections.manifest import ManifestError, identity, manifest, manifest_hash, tool_hashes
 from cim.connections.mcp_client import (
@@ -147,13 +151,18 @@ class ExposedTool:
 
 @dataclass(frozen=True)
 class CallResult:
-    """What the worker hands the model for one tool call."""
+    """What the worker hands the model for one tool call.
+
+    `notice` is CIM's own word about the call, such as a disconnect it caused. The worker sends
+    it as a system message, never inside the tool result (design §8).
+    """
 
     call_id: str
     text: str
     is_error: bool
     refused: RefusalReason | None = None
     withheld: bool = False
+    notice: str = ""
 
 
 @dataclass(frozen=True)
@@ -265,6 +274,17 @@ class _Live:
 
 
 @dataclass
+class _Session:
+    """One worker session: what it opened, and, for a model's session, its running totals."""
+
+    opened: set[str] = field(default_factory=set)
+    worker: bool = False  # started by a worker model: its start, turns and end are logged
+    turns: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+
+@dataclass
 class _Holder:
     """The task that holds one MCP adapter open: anyio scopes close in the task that opened them."""
 
@@ -296,7 +316,7 @@ class Broker:
         self._seen: dict[tuple[str, str], list[ToolHash]] = {}  # (id, manifest) -> tool hashes
         self._lock = anyio.Lock()
         self._subscribers: list[MemoryObjectSendStream[EventRecord]] = []
-        self._sessions: dict[str, set[str]] = {}  # session -> connections it opened
+        self._sessions: dict[str, _Session] = {}
         self._budgets: dict[tuple[str, str], int] = {}  # (session, connection) -> calls admitted
 
     @classmethod
@@ -418,36 +438,101 @@ class Broker:
     # -------------------------------------------------------------------------- sessions
 
     async def start_session(
-        self, connections: Iterable[str] = ()
+        self,
+        connections: Iterable[str] = (),
+        *,
+        model: str | None = None,
+        effort: str = "default",
+        task: str = "",
     ) -> tuple[str, dict[str, ConnectionState]]:
-        """A new worker session; connects each of `connections` that is not open yet."""
+        """A new session; connects each of `connections` that is not open yet.
+
+        With `model`, it is a worker model's session: `worker.session_started` is logged (the
+        task text redacted like any event), then each turn (`record_turn`) and its end.
+        """
+        wanted = list(connections)
         session = f"sess-{uuid.uuid4().hex[:12]}"
-        opened: set[str] = set()
+        info = _Session(worker=model is not None)
+        self._sessions[session] = info
+        if model is not None:
+            self._record(
+                WorkerSessionStarted(
+                    session=session, model=model, effort=effort, task=task, connections=wanted
+                )
+            )
         states: dict[str, ConnectionState] = {}
-        self._sessions[session] = opened
-        for cid in connections:
+        for cid in wanted:
             state = self.registry.get(cid) if cid in self.registry else None
             if state is None or state.status in (Status.DISCONNECTED, Status.ERROR):
                 states[cid] = await self.connect(cid, by="session", session=session)
-                opened.add(cid)
+                info.opened.add(cid)
             else:
                 states[cid] = state
         return session, states
+
+    def record_turn(
+        self,
+        session: str,
+        *,
+        model: str,
+        stop_reason: str,
+        input_tokens: int,
+        output_tokens: int,
+        cache_read_tokens: int = 0,
+        tool_calls: int = 0,
+    ) -> int:
+        """Log one model turn of a worker session; returns the turn's number."""
+        info = self._sessions.get(session)
+        if info is None or not info.worker:
+            raise BrokerError(f"no worker session {session!r}")
+        info.turns += 1
+        info.input_tokens += input_tokens
+        info.output_tokens += output_tokens
+        self._record(
+            WorkerTurn(
+                session=session,
+                turn=info.turns,
+                model=model,
+                stop_reason=stop_reason,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                cache_read_tokens=cache_read_tokens,
+                tool_calls=tool_calls,
+            )
+        )
+        return info.turns
 
     async def end_session(
         self,
         session: str,
         *,
         reason: Literal["worker_session_ended", "worker_lost"] = "worker_session_ended",
+        outcome: WorkerEndReason | None = None,
+        detail: str = "",
     ) -> None:
-        """End `session`: forget its skill loads; disconnect what it opened (unless persisted)."""
-        opened = self._sessions.pop(session, set())
+        """End `session`: log how a worker's ended, forget its skill loads and call budgets,
+        and disconnect what it opened (unless the connection persists after sessions)."""
+        info = self._sessions.pop(session, None) or _Session()
+        if info.worker:
+            ended: WorkerEndReason = outcome or (
+                "worker_lost" if reason == "worker_lost" else "completed"
+            )
+            self._record(
+                WorkerSessionEnded(
+                    session=session,
+                    reason=ended,
+                    turns=info.turns,
+                    input_tokens=info.input_tokens,
+                    output_tokens=info.output_tokens,
+                    detail=detail,
+                )
+            )
         for key in [key for key in self._budgets if key[0] == session]:
             del self._budgets[key]
         for live in self._live.values():
             if isinstance(live.adapter, SkillAdapter):
                 live.adapter.forget(session)
-        for cid in sorted(opened):
+        for cid in sorted(info.opened):
             if cid in self._live and not self.config.thresholds(cid).persist_after_session:
                 await self.disconnect(cid, reason=reason, detail=f"session {session} ended")
 
@@ -1111,9 +1196,9 @@ class Broker:
 
 
 def _noted(result: CallResult, cid: str, reason: str) -> CallResult:
-    """`result`, plus CIM's own line (outside the untrusted fence) that `cid` is now closed."""
-    note = f"\nCIM disconnected {cid} ({reason}): its tools are no longer available."
-    return replace(result, text=result.text + note)
+    """`result`, with CIM's notice that `cid` is now closed."""
+    notice = f"CIM disconnected {cid} ({reason}): its tools are no longer available."
+    return replace(result, notice=notice)
 
 
 def _owner(name: str) -> str | None:

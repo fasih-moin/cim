@@ -298,9 +298,10 @@ def test_refusals(tmp_path: Path) -> None:
             await _approved(b)
             unknown = await b.call("mcp__fs__nope", {}, session="s")
             assert unknown.refused == "tool_not_allowed"
-            assert unknown.text.endswith(
+            assert unknown.notice == (
                 "CIM disconnected fs (tool_not_allowed): its tools are no longer available."
             )
+            assert "CIM disconnected" not in unknown.text  # never inside the tool result
             violation = _events(b, PolicyViolation)[-1]
             assert (violation.rule, violation.action) == ("tool_not_allowed", "disconnected")
             state = b.state("fs")

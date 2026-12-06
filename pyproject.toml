@@ -16,6 +16,7 @@ dependencies = [
     "psutil>=6.1.0,<7",
     "pyyaml>=6,<7",
     "jsonschema>=4.20,<5",
+    "anthropic>=1,<2",
 ]
 
 [project.optional-dependencies]
