@@ -1,10 +1,24 @@
 repos:
-  - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.9.10
+  # ruff runs from the project environment, so it is the version locked in uv.lock: the same
+  # one CI uses. A separately pinned ruff-pre-commit rev drifted from the lock (v0.9.10 against
+  # 0.16.10), and the two disagreed on import order. The commands are CI's own, over the whole
+  # tree (ruff also checks Python blocks in Markdown); they check and never rewrite files.
+  # Fix what they report with `ruff check --fix .` and `ruff format .`.
+  # tests/common/test_precommit_config.py keeps these entries equal to the CI steps.
+  - repo: local
     hooks:
       - id: ruff
-        args: [--fix]
+        name: ruff check (locked version, as CI)
+        entry: uv run --no-sync ruff check .
+        language: system
+        pass_filenames: false
+        always_run: true
       - id: ruff-format
+        name: ruff format --check (locked version, as CI)
+        entry: uv run --no-sync ruff format --check .
+        language: system
+        pass_filenames: false
+        always_run: true
 
   - repo: https://github.com/gitleaks/gitleaks
     rev: v8.24.0
