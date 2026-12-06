@@ -626,8 +626,9 @@ log → auto-disconnect → worker loop → CLI/UI), with the approved SDK move 
   - **Calls:** `tools/list` is exactly the broker's exposed tools; each `tools/call` is one
     broker `tools.call` in that session (call id `mcp-<hex>`), with CIM's notice as a separate
     text block.
-  - **End:** the session ends `completed` when the client disconnects, and `worker_lost` if
-    the facade dies.
+  - **End:** the session ends `completed` when the client disconnects or stops the facade with a
+    signal (Claude Code sends SIGINT as it exits; found in the live tests), and `worker_lost`
+    if the facade dies any other way.
   - **No model turns are logged:** the client's model runs outside CIM, so only its calls are
     visible. Every call goes through the same checks and log as `cim worker run`'s.
   - **Use:** `claude mcp add cim -- cim broker mcp --connections time,git --agent claude-code`,
