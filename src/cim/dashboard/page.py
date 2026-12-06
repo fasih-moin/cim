@@ -1232,6 +1232,7 @@ def render_page(
         '<div class="actions">',
         _chain_chip(board),
         '<p class="chip live"><i class="dot"></i><span id="live-state">Live</span></p>',
+        '<a class="chip" href="/connections">Connections</a>',
         '<button type="button" id="theme">Light mode</button>',
         "</div>",
         "</div></header>",

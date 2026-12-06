@@ -41,7 +41,9 @@ from cim.common.config import CimConfig, ConfigError, load_config, starter_toml
 from cim.common.runtime import read_watch_state
 from cim.common.store import BaselineStore
 from cim.connections import cli as connections_cli
+from cim.connections.daemon import DaemonError, default_socket_path
 from cim.dashboard.board import read_board, store_fault
+from cim.dashboard.connections import ConnectionsSource
 from cim.dashboard.page import render_page
 from cim.dashboard.serve import make_server
 from cim.mcp import cli as mcp_cli
@@ -393,21 +395,49 @@ def dashboard(
             envvar="CIM_DASHBOARD_DEMO_TOKEN",
         ),
     ] = "",
+    socket: Annotated[
+        Path | None,
+        typer.Option(
+            "--socket",
+            help="Broker daemon socket for the Connections page "
+            "(default: $CIM_BROKER_SOCKET, then $XDG_RUNTIME_DIR/cim/broker.sock)",
+        ),
+    ] = None,
+    actions: Annotated[
+        bool,
+        typer.Option(
+            "--actions",
+            help="Connect/Disconnect buttons on the Connections page (per-run token)",
+        ),
+    ] = False,
 ) -> None:
-    """Open a page for one store: chain, tools, changes, calls. Read-only unless --demo."""
+    """Open a page for one store: chain, tools, changes, calls. Read-only unless --demo.
+
+    /connections shows the broker's connections (read-only unless --actions).
+    """
     if once:
         # An unreadable store still gives a page: it says so, in the broken-chain colours.
         typer.echo(render_page(read_board(db)))
         return
+    try:
+        broker_socket: Path | None = socket or default_socket_path()
+    except DaemonError:
+        broker_socket = None  # the Connections page says there is no socket
     server = make_server(
         db,
         "127.0.0.1",
         port,
         demo=demo,
         demo_token=demo_token or None,
+        connections=ConnectionsSource(broker_socket) if broker_socket is not None else None,
+        actions=actions,
     )
     bound = server.server_address[1]
     typer.echo(f"dashboard: http://127.0.0.1:{bound}")
+    typer.echo(
+        f"connections: http://127.0.0.1:{bound}/connections"
+        + (" (Connect/Disconnect on)" if actions else " (read-only)")
+    )
     if demo:
         token = getattr(server, "cim_demo_token", "")
         typer.echo(f"demo token: {token}")
