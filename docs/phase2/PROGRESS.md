@@ -443,3 +443,44 @@ Newest entry last. Each entry: date, milestone, then done / in progress / blocke
   and `cim worker run`.
 - Then 3d, live tests with the real model. That needs the owner's credentials: `ant auth login`,
   or `ANTHROPIC_API_KEY` in the gitignored `.env`.
+
+## 2026-12-06: PR #12 merged; PR-H, the command line
+
+**Done**
+- PR #12 (PR-G, the worker model loop) squash-merged as `c96f53d` at the owner's request, with
+  both gates green (948 tests, including the scripted worker on the production daemon).
+- PR-H, design §7:
+  - **`cim connections list | status | connect | disconnect | review | approve | watch`**: the
+    owner's view, through the running daemon.
+    - `status` shows the state, the counters, the pin, the thresholds, the findings at the
+      last read and the recent events.
+    - `review` ends with the exact `approve` command for the definition it showed.
+    - `watch` prints one coloured line per event.
+  - **`cim connections add | remove`** edit `connections.toml`:
+    - one block is appended or cut out, and the rest (comments included) is kept;
+    - the result is validated, or nothing is written, and the old file is kept as a
+      timestamped backup;
+    - then the daemon reloads the file and logs `connection.added` or `connection.removed`. An
+      open connection whose entry was removed or changed is disconnected first. A hand edit is
+      logged when the daemon next starts.
+  - **`cim worker run --task ... [--connections fs,time] [--effort] [--max-turns]
+    [--token-budget] [--no-fallbacks]`**: prints the outcome, turns and tokens, then the
+    answer. It reads `ANTHROPIC_API_KEY` from the gitignored `.env` only when the environment
+    has no credential.
+  - **Daemon:** new `connections.reload` and `connections.history`; `connections.status` also
+    returns the thresholds.
+  - **Found and fixed (in the new editor's own tests):**
+    - removing a connection also removed the comment that belonged to the next one; comments
+      now stay with the block they sit above;
+    - two edits in the same second gave their backups the same name, so the second overwrote
+      the first; a later backup now gets a `-2`, `-3`, ... suffix.
+  - **Tests:**
+    - every command against a real daemon with a real `connections.toml`;
+    - edits that must be refused (duplicate id, bad entry, plain-text secret in a header,
+      `http://` to a remote host, unparseable file, inline tables);
+    - the config sync on restart and reload;
+    - `worker run` with a scripted model, and its key handling.
+
+**Next**
+- PR-I, the dashboard's Connections page (`/connections`, `/api/connections`).
+- Then 3d, live tests. These need the owner's credentials, and I will ask first.

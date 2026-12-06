@@ -456,6 +456,26 @@ cim worker run --task TEXT --connections fs,time [--max-turns 30] [--token-budge
 cim log verify [--store P] [--anchors F] / cim log anchor [--to PATH]
 ```
 
+**As built (PR-H):**
+- **The daemon.** Every `connections` command but `add` and `remove` asks the running daemon
+  and exits 1 when none answers. `disconnect --reason` is the logged detail. `watch --count N`
+  stops after N events.
+- **`add` and `remove` edit `connections.toml` (`cim.connections.editing`):**
+  - `add` appends one `[[connection]]` block; `remove` cuts out one block, with its
+    `[connection.*]` tables and the comment lines right above it.
+  - The rest of the file, comments included, is kept.
+  - The new text must parse and differ from the old by that one entry; otherwise nothing is
+    written.
+  - The old file is kept as `connections.toml.<UTC time>.bak`.
+- **Logging the change.** The daemon is the only store writer, so `add`/`remove` then ask it to
+  reload (`connections.reload`). It logs `connection.added` and `connection.removed`, and
+  disconnects (`manual`) an open connection whose entry was removed or changed. A hand edit,
+  or an edit made while the daemon is down, is logged when it next starts.
+- **New daemon methods:** `connections.history` (a connection's latest stored events, for
+  `status`); `connections.status` also returns the thresholds in force.
+- **`cim worker run`** reads `ANTHROPIC_API_KEY` from the `.env` next to `cim.toml` only when
+  the environment has no credential. Exit 0 means the task completed; 1 means any other outcome.
+
 **Dashboard:**
 - A `/connections` page: status table, a per-connection panel (pin, counters, recent events,
   findings) and a live event feed through `/api/connections`.
