@@ -393,3 +393,53 @@ Newest entry last. Each entry: date, milestone, then done / in progress / blocke
 - PR-G `feat(worker): add the worker model tool loop`: the `anthropic` SDK, `ModelClient` and
   a scripted client for tests, `claude-sonnet-5-5` at effort `low`, budgets and session
   events.
+
+## 2026-12-06: PR #11 merged; PR-G, the worker model loop
+
+**Done**
+- PR #11 (PR-F, auto-disconnect) squash-merged as `6f40620` at the owner's request, with both
+  gates green (917 tests, including the sandboxed sys test of a server that dies).
+- PR-G, design §8 (`cim.worker`):
+  - **Model client.** `AnthropicModelClient` sends exactly the request decided for the worker:
+    - `claude-sonnet-5-5` at effort `low`, with adaptive thinking (no `thinking` field);
+    - `tool_choice` `auto`, with only the broker's tools;
+    - 16,000 `max_tokens`, not streamed;
+    - prompt caching on;
+    - server-side refusal fallbacks (`fallbacks: "default"`) on by default.
+
+    Credentials come only from the SDK's own resolution (`ant auth login` or
+    `ANTHROPIC_API_KEY`). API errors and missing credentials become one-line errors.
+    `ScriptedModelClient` plays the model in tests and CI, so nothing there calls the API.
+  - **The loop** (`run_task`):
+    - one task is one broker session, and the tools are listed once;
+    - each tool call goes through `tools.call`, with the model's tool-use id as the call id;
+    - all of a turn's results go back in one message;
+    - CIM's notices (a disconnect it made) follow as a mid-conversation system message, never
+      inside a tool result;
+    - limits: 30 turns and 200,000 tokens;
+    - outcomes: completed, refusal (with its category), max_turns, token_budget_exhausted,
+      error, interrupted, and worker_lost (if the worker dies).
+  - **Broker and daemon.** The broker records the worker's start, turns and end through the
+    new `sessions.turn` and the extended `sessions.start`/`sessions.end`, so the daemon stays
+    the only store writer.
+  - **Broker change.** A disconnect notice is now a separate `notice` field on the call
+    result, no longer appended to the tool text.
+  - **Dependency:** `anthropic` 1.17.0 (pinned in `uv.lock`).
+  - **Found and fixed:** `BrokerClient.request` reported a daemon that had gone away as an
+    error only when reading. Writing to it raised a raw broken-pipe error, which would have
+    crashed a worker whose daemon stopped mid-task. Both now give the same `BrokerClientError`,
+    and the session ends as `worker_lost` in the log.
+  - **Tests:**
+    - the whole flow over the real socket, with the exact tool set (#77 E5) and every call
+      recorded under the model's tool-use ids (#77 E4);
+    - every session outcome;
+    - the request checked byte for byte against an offline mock transport, plus every API
+      error;
+    - a `sys` test in which a scripted worker completes a task through the production daemon
+      and a sandboxed server.
+
+**Next**
+- PR-H, the CLI: `cim connections list|add|remove|connect|disconnect|review|approve|status|watch`
+  and `cim worker run`.
+- Then 3d, live tests with the real model. That needs the owner's credentials: `ant auth login`,
+  or `ANTHROPIC_API_KEY` in the gitignored `.env`.
