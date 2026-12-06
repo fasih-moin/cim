@@ -157,3 +157,48 @@ Newest entry last. Each entry: date, milestone, then done / in progress / blocke
 **Next**
 - PR-C `feat(mcp): add stdio and HTTP client adapters`: shared scope module, scoped and bwrap
   launcher, adapters on the SDK `Client`, raw-definition pins, fake servers.
+
+## 2026-12-06: PR #5 merged; PR-C, MCP client adapters and the sandboxed launch
+
+**Done**
+- PR #5 (PR-B, the connection registry) squash-merged as `5171ef9`, both gates green, at the
+  owner's request.
+- PR-C (design §4.2, §4.3, §5.1):
+  - `cim.common.scope`: the systemd-scope primitives moved out of `cim.skills.scoped`, which
+    re-exports its old names. All 185 skills and system tests pass unchanged on real scopes.
+  - `cim.connections.manifest`: the pin document, `cim-mcp-manifest/1`, hashed with SHA-256
+    over Phase 1 canonical JSON. It covers identity, server instructions and every tool field
+    as sent (unknown fields included); it is order-independent and leaves out the server
+    version and paging fields.
+  - `cim.connections.sandbox`: `plan_launch` for stdio servers. Each server gets its own
+    systemd user scope (`MemoryMax`/`TasksMax`/`CPUQuota`) and runs under `bwrap`
+    (read-only `/`, private `/tmp`, fresh `HOME`, declared writable paths, no network unless
+    `network = true`). `network = false` without `bwrap` is refused.
+  - Secrets reach the server only through the process environment, never a command line.
+    `env --unset` drops `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`, `INVOCATION_ID` and the
+    SDK's host variables.
+  - `cim.connections.mcp_client`: `McpAdapter` on the SDK v2 `Client` (protocol negotiation,
+    no cache), with a raw-JSON tee so pins see unknown fields. The tee keeps only the newest
+    reply of each method. Calls run one at a time per connection, with typed outcomes:
+    timeout, connection lost, protocol error, `input_required` refused. Definitions cover
+    every page, with page and size limits.
+  - Adapter factories: stdio (stderr captured; scope killed and `HOME` removed on close) and
+    Streamable HTTP (secret headers on a broker-owned `httpx2` client that the adapter closes).
+  - Tests: a configurable stdlib fake MCP server (both eras); a real SDK Streamable HTTP
+    server on loopback (it proves the resolved `Authorization` header arrives); `sys` tests on
+    the real scope plus `bwrap`. The `sys` tests show the server's environment is exactly the
+    planned one, the secret is in no command line, the cgroup limits are applied, there is no
+    network (not even host loopback) unless allowed, only writable paths can be written, and
+    close kills the scope, even a child the server left running.
+- Found and fixed while testing:
+  - systemd adds `INVOCATION_ID` to every unit, and `bwrap` sets `PWD`. The first is now
+    removed; the second is recorded as part of the planned environment.
+  - A shielded cancel scope around the SDK's exit stack broke anyio's scope nesting; it was
+    removed.
+
+**Deferred (by design to a later PR)**
+- `tools/list_changed` subscriptions, together with the re-check triggers in PR-E/F.
+- Tool-name exposure and sanitising (`mcp__<id>__<tool>`), in the broker (PR-E).
+
+**Next**
+- PR-D `feat(skills): add the skills adapter`.
