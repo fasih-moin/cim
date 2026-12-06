@@ -21,7 +21,11 @@ import anyio
 import pytest
 
 from cim.common.scope import new_invocation_id, read_members, scope_available, scope_cgroup
-from cim.connections.config import McpStdioConnection
+from cim.common.store import BaselineStore
+from cim.connections.broker import Broker
+from cim.connections.config import ConnectionsFile, McpStdioConnection
+from cim.connections.daemon import serve_broker
+from cim.connections.eventlog import EventLog
 from cim.connections.mcp_client import McpAdapter, stdio_adapter
 from cim.connections.sandbox import LaunchPlan, find_bwrap, plan_launch
 
@@ -48,7 +52,9 @@ def runtime() -> Iterator[Path]:
         shutil.rmtree(path, ignore_errors=True)
 
 
-def _launch(runtime: Path, **fields: Any) -> tuple[McpAdapter, LaunchPlan]:
+def _launch(
+    runtime: Path, *, sandboxed: bool = True, **fields: Any
+) -> tuple[McpAdapter, LaunchPlan]:
     home = runtime / "home"
     home.mkdir()
     connection = McpStdioConnection.model_validate(
@@ -65,7 +71,7 @@ def _launch(runtime: Path, **fields: Any) -> tuple[McpAdapter, LaunchPlan]:
         declared_env={"API_TOKEN": SECRET},
         home=home,
         invocation_id=new_invocation_id(),
-        bwrap=find_bwrap(),
+        bwrap=find_bwrap() if sandboxed else None,
         host_env=dict(os.environ),
     )
     return stdio_adapter(plan, connect_timeout_s=20), plan
@@ -146,8 +152,10 @@ def test_only_writable_paths_can_be_written(runtime: Path) -> None:
         async with adapter as a:
             ok = _text(await a.call("write", {"path": str(allowed / "f")}, timeout_s=10))
             assert ok == "written"
-            denied = _text(await a.call("write", {"path": str(other / "f")}, timeout_s=10))
-            assert denied.startswith("refused") and "Read-only" in denied
+            hidden = _text(await a.call("write", {"path": str(other / "f")}, timeout_s=10))
+            assert hidden.startswith("refused") and "No such file" in hidden  # not even visible
+            system = _text(await a.call("write", {"path": "/usr/cim-sandbox-test"}, timeout_s=10))
+            assert system.startswith("refused") and "Read-only" in system
 
     _run(body)
     assert (allowed / "f").exists()
@@ -179,3 +187,79 @@ def test_close_kills_what_the_server_left_behind(runtime: Path) -> None:
     _run(body)
     assert plan.unit is not None and scope_cgroup(plan.unit) is None
     assert not Path(f"/proc/{leaked[0]}").exists()  # the outliving child was killed with its scope
+
+
+def test_the_user_files_and_the_broker_socket_are_hidden(runtime: Path) -> None:
+    """Found in the live tests: read-only was still readable, and the broker socket reachable."""
+    user_home = Path.home()
+    secret = runtime / "keys" / "id_test"
+    secret.parent.mkdir()
+    secret.write_text("not for servers", encoding="utf-8")
+    listening = socket.socket(socket.AF_UNIX)
+    listening.bind(str(runtime / "fake-broker.sock"))
+    listening.listen(1)
+    adapter, plan = _launch(runtime)
+
+    async def body() -> None:
+        async with adapter as a:
+            for path in (secret, user_home / ".bashrc", user_home / ".ssh", user_home):
+                seen = _text(await a.call("exists", {"path": str(path)}, timeout_s=10))
+                if path == user_home:
+                    assert seen == "visible"  # an empty folder now
+                else:
+                    assert seen == "hidden", path
+            reached = _text(
+                await a.call("connect", {"path": str(runtime / "fake-broker.sock")}, timeout_s=10)
+            )
+            assert reached.startswith("unreachable"), reached
+            assert _text(await a.call("exists", {"path": FAKE}, timeout_s=10)) == "visible"
+
+    try:
+        _run(body)
+    finally:
+        listening.close()
+    assert "--tmpfs" in plan.argv and str(user_home) in plan.argv
+
+
+def test_the_daemon_refuses_a_process_cim_runs_even_without_the_sandbox(runtime: Path) -> None:
+    """The second line: a server in a CIM scope may not use the broker, socket visible or not."""
+    run = runtime / "run"
+    run.mkdir(mode=0o700)
+    sock = run / "broker.sock"
+    adapter, plan = _launch(runtime, sandboxed=False, network=True)  # sees the real socket
+
+    async def body() -> None:
+        with BaselineStore(runtime / "store.sqlite") as store:
+            log = EventLog(store, key=b"k" * 32, artefact_type=lambda _c: "mcp_server")
+            async with Broker.running(ConnectionsFile(), log, _NoAdapters()) as broker:
+                stop, ready = anyio.Event(), anyio.Event()
+                async with anyio.create_task_group() as group:
+                    group.start_soon(
+                        lambda: serve_broker(
+                            broker,
+                            socket_path=sock,
+                            store_path=runtime / "store.sqlite",
+                            anchors_path=runtime / "anchors.jsonl",
+                            stop=stop,
+                            ready=ready,
+                        )
+                    )
+                    await ready.wait()
+                    async with adapter as a:
+                        said = _text(await a.call("connect", {"path": str(sock)}, timeout_s=10))
+                    stop.set()
+        assert said.startswith("answered:"), said
+        assert "-32001" in said and f"a process CIM runs ({plan.unit}.scope)" in said
+
+    _run(body)
+
+
+class _NoAdapters:
+    def mcp(self, *_args: Any) -> Any:
+        raise AssertionError("no connections here")
+
+    def skill(self, *_args: Any) -> Any:
+        raise AssertionError("no connections here")
+
+    def secrets(self) -> tuple[str, ...]:
+        return ()

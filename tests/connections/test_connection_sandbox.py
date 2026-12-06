@@ -8,7 +8,13 @@ from typing import Any
 import pytest
 
 from cim.connections.config import McpStdioConnection
-from cim.connections.sandbox import BASE_PATH, LaunchPlan, SandboxError, plan_launch
+from cim.connections.sandbox import (
+    BASE_PATH,
+    LaunchPlan,
+    SandboxError,
+    hidden_roots,
+    plan_launch,
+)
 
 HOST = {
     "XDG_RUNTIME_DIR": "/run/user/1000",
@@ -151,3 +157,87 @@ def test_no_user_session_is_refused(tmp_path: Path) -> None:
 def test_program_with_equals_is_refused_without_bwrap(tmp_path: Path) -> None:
     with pytest.raises(SandboxError, match="must not contain '='"):
         _plan(tmp_path, bwrap=None, network=True, command=("A=B", "x"))
+
+
+def _mounts(argv: tuple[str, ...], flag: str) -> list[str]:
+    tail = list(argv[argv.index("/usr/bin/bwrap") :])
+    return [tail[i + 1] for i, arg in enumerate(tail) if arg == flag]
+
+
+def test_the_user_home_and_runtime_folder_are_hidden_but_what_the_server_needs_is_shown(
+    tmp_path: Path,
+) -> None:
+    user = tmp_path / "user"
+    runtime = tmp_path / "run"
+    runtime.mkdir()
+    interpreter = user / ".local" / "share" / "uv" / "python" / "cpython-3.12"
+    (interpreter / "bin").mkdir(parents=True)
+    venv = user / "servers" / ".venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text(f"home = {interpreter / 'bin'}\nversion = 3.12\n", "utf-8")
+    program = venv / "bin" / "mcp-server-time"
+    program.write_text("#!/bin/sh\n", "utf-8")
+    data, repo, work = user / "data", user / "repo", user / "work"
+    for folder in (data, repo, work):
+        folder.mkdir()
+    (user / ".ssh").mkdir()
+    connection = _connection(
+        tmp_path,
+        command=(str(program), "--repository", str(repo), "relative", "/no/such/path"),
+        readable=(data,),
+        writable=(repo,),
+        cwd=work,
+    )
+    host = {**HOST, "HOME": str(user), "XDG_RUNTIME_DIR": str(runtime)}
+    assert hidden_roots(host) == (user, runtime)
+    plan = plan_launch(
+        connection,
+        declared_env={},
+        home=runtime / "cim" / "home-fs",
+        invocation_id="inv",
+        bwrap="/usr/bin/bwrap",
+        host_env=host,
+    )
+    assert _mounts(plan.argv, "--tmpfs") == ["/tmp", str(user), str(runtime)]
+    assert _mounts(plan.argv, "--ro-bind") == [
+        "/",
+        str(data),
+        str(venv),
+        str(interpreter),
+        str(work),
+    ]
+    assert _mounts(plan.argv, "--bind") == [str(runtime / "cim" / "home-fs"), str(repo)]
+    argv = list(plan.argv)
+    last_tmpfs = max(i for i, arg in enumerate(argv) if arg == "--tmpfs")
+    assert last_tmpfs < argv.index(str(data)) < argv.index(str(runtime / "cim" / "home-fs"))
+    assert str(user / ".ssh") not in argv  # nothing else under the hidden home comes back
+
+
+def test_hidden_roots_skip_what_cannot_be_hidden(tmp_path: Path) -> None:
+    assert hidden_roots({"HOME": "/", "XDG_RUNTIME_DIR": "relative/run"}) == ()
+    assert hidden_roots({"HOME": str(tmp_path / "missing")}) == ()
+    assert hidden_roots({"HOME": str(tmp_path), "XDG_RUNTIME_DIR": str(tmp_path)}) == (tmp_path,)
+
+
+def test_readable_paths_must_exist(tmp_path: Path) -> None:
+    with pytest.raises(SandboxError, match="readable paths must exist"):
+        _plan(tmp_path, readable=(tmp_path / "nope",))
+
+
+def test_readable_paths_are_resolved_like_writable(tmp_path: Path) -> None:
+    from cim.connections.config import parse_connections
+
+    found = parse_connections(
+        {
+            "connection": [
+                {
+                    "id": "fs",
+                    "type": "mcp-stdio",
+                    "command": ["srv"],
+                    "readable": ["data", "~/cache"],
+                }
+            ]
+        },
+        source=tmp_path / "connections.toml",
+    ).get("fs")
+    assert found.readable == (tmp_path / "data", Path.home() / "cache")  # type: ignore[union-attr]

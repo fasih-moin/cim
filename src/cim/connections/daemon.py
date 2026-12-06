@@ -7,6 +7,10 @@ its clients. It holds every server process and credential, and the clients hold 
 - Its folder is mode 0700 and the socket 0600.
 - Every client's uid is read from the kernel (`SO_PEERCRED`), and anyone but the daemon's own
   user is refused.
+- A client running inside a scope CIM started (`cim-mcp-…` for an MCP server, `cim-skill-…`
+  for a skill run) is refused too, although it is the same user: a server must never approve
+  itself or call other connections. The sandbox already hides the socket from servers; this is
+  the second line.
 - A stale socket file is removed at start-up; a daemon that is already listening is never
   replaced.
 
@@ -40,6 +44,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import struct
 import threading
@@ -66,6 +71,7 @@ SOCKET_ENV = "CIM_BROKER_SOCKET"
 MAX_FRAME = 4 * 1024 * 1024
 ANCHOR_INTERVAL_S = 600.0
 MAX_HISTORY = 500
+CIM_SCOPE = re.compile(r"^cim-(mcp|skill)-[^/]*\.scope$")
 
 PARSE_ERROR = -32700
 INVALID_REQUEST = -32600
@@ -96,11 +102,34 @@ def default_socket_path(env: Mapping[str, str] | None = None) -> Path:
     return Path(runtime) / "cim" / "broker.sock"
 
 
-def peer_uid(sock: socket.socket) -> int:
-    """The uid of the process on the other end of a Unix socket, as the kernel reports it."""
+def peer_credentials(sock: socket.socket) -> tuple[int, int]:
+    """The pid and uid of the process on the other end of a Unix socket, from the kernel."""
     raw = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
-    _pid, uid, _gid = struct.unpack("3i", raw)
-    return int(uid)
+    pid, uid, _gid = struct.unpack("3i", raw)
+    return int(pid), int(uid)
+
+
+def peer_uid(sock: socket.socket) -> int:
+    return peer_credentials(sock)[1]
+
+
+def scope_in_cgroup(text: str) -> str | None:
+    """The CIM scope named in a `/proc/<pid>/cgroup` text, if the process runs in one."""
+    for line in text.splitlines():
+        _hierarchy, _, rest = line.partition(":")
+        _controllers, _, path = rest.partition(":")
+        for part in path.split("/"):
+            if CIM_SCOPE.match(part):
+                return part
+    return None
+
+
+def cim_scope_of(pid: int) -> str | None:
+    """The CIM scope process `pid` runs in (an MCP server or a skill run), if any."""
+    try:
+        return scope_in_cgroup(Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8"))
+    except OSError:
+        return None  # gone already: it can send nothing
 
 
 def state_json(state: ConnectionState) -> dict[str, Any]:
@@ -157,9 +186,17 @@ class Daemon:
         """One client connection: requests, or (after events.subscribe) an event stream."""
         async with stream:
             raw = stream.extra(SocketAttribute.raw_socket)
-            if peer_uid(raw) != os.getuid():
+            pid, uid = peer_credentials(raw)
+            if uid != os.getuid():
                 await _send(
                     stream, _error(None, FORBIDDEN, "only the daemon's own user may connect")
+                )
+                return
+            scope = cim_scope_of(pid)
+            if scope is not None:
+                await _send(
+                    stream,
+                    _error(None, FORBIDDEN, f"a process CIM runs ({scope}) may not use the broker"),
                 )
                 return
             reader = BufferedByteReceiveStream(stream)

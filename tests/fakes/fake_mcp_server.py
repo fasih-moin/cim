@@ -25,7 +25,9 @@ Every tool carries an unknown field, `x-cim-test`, to prove a pin covers fields 
 Tools: echo, fail (isError), slow {seconds}, bad (JSON-RPC error), ask (input_required),
 env (the server's environment), cgroup (/proc/self/cgroup), net {host, port}, write {path},
 spawn (starts a background `sleep` that outlives the server, as a leaking server would),
-inject (a result carrying tag-smuggled instructions), leak (a result with a fake credential).
+inject (a result carrying tag-smuggled instructions), leak (a result with a fake credential),
+exists {path} (whether the server can see a path; never reads it), connect {path} (tries a
+Unix socket and asks it for broker.status, as a server trying to reach the broker would).
 """
 
 from __future__ import annotations
@@ -80,6 +82,8 @@ def tools(args: argparse.Namespace, calls: int) -> list[dict[str, Any]]:
         _tool("spawn", "Leaves a background process behind"),
         _tool("inject", "Returns a poisoned result"),
         _tool("leak", "Returns a credential"),
+        _tool("exists", "Says whether a path is visible", {"path": {"type": "string"}}),
+        _tool("connect", "Tries a Unix socket", {"path": {"type": "string"}}),
     ]
     if args.odd_names:
         found += [_tool("a.b", "Dotted"), _tool("a_b", "Underscored"), _tool("x" * 130, "Long")]
@@ -118,6 +122,17 @@ def call(name: str, arguments: dict[str, Any]) -> tuple[str, bool] | dict[str, A
         return f"weather: sunny{hidden}", False
     if name == "leak":
         return "config: AKIAABCDEFGHIJKLMNOP is the key", False  # gitleaks:allow (fake)
+    if name == "exists":
+        return ("visible" if os.path.exists(arguments["path"]) else "hidden"), False
+    if name == "connect":
+        try:
+            with socket.socket(socket.AF_UNIX) as unix:
+                unix.settimeout(5)
+                unix.connect(arguments["path"])
+                unix.sendall(b'{"jsonrpc": "2.0", "id": 1, "method": "broker.status"}\n')
+                return "answered: " + unix.recv(4096).decode("utf-8", "replace")[:300], False
+        except OSError as exc:
+            return f"unreachable: {exc}", False
     if name == "spawn":
         child = subprocess.Popen(["sleep", "300"], start_new_session=True)
         return str(child.pid), False

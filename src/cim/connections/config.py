@@ -6,9 +6,9 @@ apart from `[mcp.servers]`, which lists servers Phase 1 only *observes*. Rules, 
 - **No secrets in the file:** a header or environment value whose name looks secret
   (`Authorization`, `*_TOKEN`, `*_API_KEY`, ...) must be a `${secret:NAME}` reference
   (`cim.connections.secrets`), never the value itself.
-- **Paths** (`cwd`, `writable`, a skill's `path`) are relative to the file's own folder, and `~`
-  is expanded. In a stdio `command`, `~` at the start of an argument is expanded too, because
-  there is no shell to do it; nothing else in the command line is touched.
+- **Paths** (`cwd`, `writable`, `readable`, a skill's `path`) are relative to the file's own
+  folder, and `~` is expanded. In a stdio `command`, `~` at the start of an argument is expanded
+  too, because there is no shell to do it; nothing else in the command line is touched.
 
 The broker refuses to spawn anything this file does not list (MCP security best practices:
 a proxy MUST NOT be a generic spawner).
@@ -119,6 +119,9 @@ class McpStdioConnection(_McpConnection):
     env: Mapping[str, str] = Field(default_factory=dict)
     network: bool = False  # False: the server runs with no network (bwrap --unshare-net)
     writable: tuple[Path, ...] = ()  # everything else is read-only inside the sandbox
+    # Under the user's home, the sandbox shows only what the server needs (its own command,
+    # cwd and writable paths); `readable` adds more, read-only (a package cache, data).
+    readable: tuple[Path, ...] = ()
     limits: Limits = Limits()
 
     @field_validator("command")
@@ -303,10 +306,11 @@ def _with_paths(item: Any, base: Path | None) -> Any:
     for key in ("cwd", "path"):
         if isinstance(out.get(key), str):
             out[key] = _resolve(out[key], base)
-    if isinstance(out.get("writable"), list):
-        out["writable"] = tuple(
-            _resolve(entry, base) if isinstance(entry, str) else entry for entry in out["writable"]
-        )
+    for key in ("writable", "readable"):
+        if isinstance(out.get(key), list):
+            out[key] = tuple(
+                _resolve(entry, base) if isinstance(entry, str) else entry for entry in out[key]
+            )
     if isinstance(out.get("command"), list):
         out["command"] = tuple(
             _home(arg) if isinstance(arg, str) else arg for arg in out["command"]
