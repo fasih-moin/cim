@@ -75,3 +75,23 @@ def test_event_record_needs_a_zulu_second_timestamp() -> None:
     EventRecord(ts="2026-12-06T10:00:00Z", event=event)
     with pytest.raises(ValidationError):
         EventRecord(ts="2026-12-06 10:00:00", event=event)
+
+
+def test_worker_events_have_no_connection_and_content_is_bounded() -> None:
+    from cim.connections.events import Content, WorkerSessionEnded, connection_of
+
+    ended = parse_event(
+        {
+            "event": "worker.session_ended",
+            "session": "w1",
+            "reason": "completed",
+            "turns": 3,
+            "input_tokens": 10,
+            "output_tokens": 5,
+        }
+    )
+    assert isinstance(ended, WorkerSessionEnded)
+    assert connection_of(ended) is None
+    assert connection_of(Disconnected(connection="fs", reason="manual")) == "fs"
+    with pytest.raises(ValidationError):
+        Content(hmac_sha256=H, full_bytes=1, stored_bytes=1, truncated=False, redactions=["x"] * 51)

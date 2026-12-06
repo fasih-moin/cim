@@ -29,8 +29,14 @@ from cim.connections.events import (
     ConnectionRemoved,
     ConnectRequested,
     Disconnected,
+    Discovered,
     EventRecord,
+    IntegrityChecked,
+    PolicyViolation,
+    ProcessExited,
+    ProcessStarted,
     Quarantined,
+    connection_of,
 )
 
 
@@ -73,12 +79,17 @@ class ConnectionState:
 def transition(state: ConnectionState, record: EventRecord) -> ConnectionState:
     """The state after `record`. Pure: the same inputs always give the same state."""
     event, ts = record.event, record.ts
-    if event.connection != state.id:
-        raise TransitionError(f"event for {event.connection!r} applied to {state.id!r}")
+    owner = connection_of(event)
+    if owner != state.id:
+        raise TransitionError(f"event for {owner!r} applied to {state.id!r}")
     status = state.status
     refused = TransitionError(f"{state.id}: {event.event} is not allowed while {status.value}")
 
     match event:
+        case ProcessStarted() | ProcessExited() | Discovered() | IntegrityChecked():
+            return state  # evidence only: what the broker saw, not a change of state
+        case PolicyViolation():
+            return state  # the refusal, disconnect or quarantine it led to is its own event
         case ConnectionAdded():
             return replace(state, type=event.type, source=event.source, removed=False)
         case ConnectionRemoved():
@@ -184,9 +195,11 @@ class Registry:
             registry.apply(record)
         return registry
 
-    def apply(self, record: EventRecord) -> ConnectionState:
-        """Apply one event and return the connection's new state."""
-        cid = record.event.connection
+    def apply(self, record: EventRecord) -> ConnectionState | None:
+        """Apply one event and return the connection's new state (None for a worker event)."""
+        cid = connection_of(record.event)
+        if cid is None:
+            return None
         current = self._states.get(cid)
         if current is None:  # history of a connection no longer in connections.toml
             current = ConnectionState(id=cid, type="unknown", source="", configured=False)
