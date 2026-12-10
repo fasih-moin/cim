@@ -223,6 +223,76 @@ systemd-run --user --scope --quiet --unit=cim-mcp-<id>-<8 hex>
     socket was missing, while the real `time`, `git` and `fetch` servers and the skills kept
     working.
 
+**The worker in its own sandbox (worker sandbox, stage 1):**
+- **Why:** the worker process holds the Claude API key and every tool result. It runs the
+  `anthropic` SDK and its dependencies on untrusted tool output. If any of that is ever
+  compromised, it should reach nothing but the broker's worker methods.
+- **Launch:** `cim worker run` plans the sandbox (`cim.worker.sandbox`), then runs `cim worker
+  run --in-sandbox` inside it. The plan reuses the helpers `plan_launch` is built from
+  (`scope_command`, `bwrap_command`, `program_paths`, `visible`):
+
+  ```
+  systemd-run --user --scope --unit=cim-worker-<launch id> -p MemoryMax=1G -p TasksMax=128
+      -p CPUQuota=100% -- env --unset=… --
+    bwrap --die-with-parent --new-session --unshare-pid --ro-bind / / --dev /dev --proc /proc
+          --tmpfs /tmp --tmpfs <home> --tmpfs <runtime dir> --dir /tmp/home
+          --ro-bind <venv> --ro-bind <interpreter> --ro-bind <cim import root>
+          --ro-bind <cim.toml> --ro-bind <broker.sock> --chdir /tmp/home --
+    <venv python> -I -m cim worker run --in-sandbox --socket <broker.sock> --config <cim.toml> …
+  ```
+
+  - The limits come from `[worker.limits]` in `cim.toml`.
+  - The scope is named after a launch id, because the broker's session does not exist yet.
+    `worker.session_started` records the scope, which ties the two together.
+- **What it sees:**
+  - a read-only filesystem, a private `/tmp`, and a fresh `HOME` (`/tmp/home`);
+  - the user's home and runtime folder are empty, apart from what is shown back read-only:
+    - the Python environment and the interpreter it was made from;
+    - the folder `cim` is imported from (`src/`, not the whole checkout, because a `.env`
+      there may hold connection secrets);
+    - `cim.toml` (that file only);
+    - the broker socket (that file only, not the runtime folder);
+  - its own process list, so other processes' command lines are not visible;
+  - a read-only cgroup filesystem, so the worker cannot move itself out of its scope (the
+    ADR-007 limit, closed for the worker);
+  - the network, for the Claude API (stage 2 narrows it).
+- **Environment:** `PATH`, `HOME`, `LANG`, and `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`,
+  plus `PWD` from bwrap.
+  - The outer command takes the credential from its environment, or else from the `.env`
+    next to `cim.toml`.
+  - It passes the credential through `systemd-run`'s process environment, never as an
+    argument.
+  - An `ant auth login` profile lives in the hidden home, so a sandboxed worker cannot use
+    one.
+- **Refused, never weakened:**
+  - With no bubblewrap or no systemd user session, `cim worker run` exits with code 2 and
+    says why.
+  - `--no-sandbox` is for development. It warns on stderr and sends `sandbox: "disabled"`,
+    and the broker logs a `worker.warning` (`sandbox_disabled`) for the session.
+  - `--in-sandbox` is refused unless `/proc/self/cgroup` shows a `cim-worker-…` scope.
+- **Ctrl-C:**
+  - The sandbox starts in its own process group, so only the launcher gets the signal.
+  - The launcher passes SIGINT to the worker, skipping bwrap, so the worker ends its session
+    as `interrupted`.
+  - After 10 s the launcher kills the scope.
+- **Daemon:**
+  - A client in a `cim-worker-…` scope may call only `sessions.start`, `sessions.turn`,
+    `sessions.end`, `tools.list` and `tools.call`, and the last three only on sessions it
+    started on the same connection.
+  - Every other method is forbidden (-32001): `connections.*` (approve, connect, reload,
+    review, …), `broker.*`, `events.subscribe`, `log.anchor`.
+  - `cim-mcp-…` and `cim-skill-…` clients stay fully refused.
+  - Each refusal is logged as `broker.client_refused`, with the scope and the method.
+- **Verified** (`tests/sys/test_worker_sandbox_sys.py`, against the production daemon and a
+  sandboxed server):
+  - a scripted worker in the sandbox called a tool through the broker;
+  - it got -32001 for every method above, and for a call in another client's session;
+  - it could not read a file planted in `$HOME`;
+  - in `$XDG_RUNTIME_DIR` it saw only the socket;
+  - its environment was exactly the allow-list;
+  - it could not leave its scope.
+  - The real `cim worker run`, outer and inner, also reached the broker from its scope.
+
 ### 4.3 MCP client adapters
 
 - **SDK:** `mcp>=2.3,<3`, `Client` in `mode="auto"` (probes `server/discover`, falls back to
@@ -383,7 +453,9 @@ All Phase 2 events use the Phase 1 envelope and store, with one **contract chang
 | `call.response` | `call_id`, `duration_ms`, `is_error`, `result` (redacted), `findings`, `withheld` |
 | `call.refused` / `call.error` | `call_id`, `tool`, `reason` / `code`, `message`, `timeout` |
 | `policy.violation` | `rule`, `detail`, `action` |
-| `worker.session_started` / `worker.turn` / `worker.session_ended` | `model`, `effort`, `task` (redacted), `connections` / `turn`, `stop_reason`, `usage` / `reason`, totals |
+| `worker.session_started` / `worker.turn` / `worker.session_ended` | `model`, `effort`, `task` (redacted), `connections`, `scope` (the client's CIM scope, from the kernel; worker sandbox) / `turn`, `stop_reason`, `usage` / `reason`, totals |
+| `worker.warning` (worker sandbox) | `session`, `warning` (`sandbox_disabled`), `detail` |
+| `broker.client_refused` (worker sandbox) | `scope`, `method` (none when refused at connect), `detail`; under the `monitor` artefact `worker` |
 
 **Every payload also carries a content-hash block:**
 ```json
@@ -579,6 +651,11 @@ cim log verify [--store P] [--anchors F] / cim log anchor [--to PATH]
 - **No credentials.** The first turn fails with a one-line error naming `ant auth login` and
   `ANTHROPIC_API_KEY`, and the session ends as `error`.
 - **`cim worker run`** comes with the CLI (PR-H).
+- **Sandboxed (worker sandbox, stage 1):** `cim worker run` runs the worker in a
+  `cim-worker-…` scope under bubblewrap, and the daemon allows it only the session and tool
+  methods (§4.2). The credential is `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`: the
+  sandbox hides an `ant auth login` profile. `--no-sandbox` is for development and is logged
+  as a `worker.warning`.
 
 ## 9. Threat model (short)
 
@@ -591,8 +668,9 @@ cim log verify [--store P] [--anchors F] / cim log anchor [--to PATH]
 | **Runaway loops** | The model calls a tool in a loop | Per-call timeout, rate limit, call budget, token budget, max turns, idle timeout | Spend up to the budgets |
 | **Compromised skill script** | An edited `scripts/count.py` exfiltrates files | Folder pin (any change means quarantine); runs only via the scoped and straced exec path with `env -i`, a temporary `HOME` and a timeout; leaked processes killed; behaviour scored | A same-user process can leave its user scope and read the operator's files (ADR-007). Option C later |
 | **Log tampering** | Editing or deleting events, or rebuilding the store | Chain v2, schema validation, anchors outside the store, `cim log verify` | An attacker with the account can also rewrite the anchor file unless anchors are copied off the machine |
-| **Bypass** | The worker reaching a server directly | No non-broker tools in requests; servers are broker children; credentials only in the broker | Software outside CIM can still start its own servers; the owner's configs must not |
-| **Server reaching the user's secrets or the broker** (found in 3d) | A sandboxed server reads `~/.ssh` or another tool's credentials, or connects to the broker socket and approves itself | bwrap hides the home and runtime folders and shows back only what the server needs (§4.2); the daemon refuses clients inside a CIM scope | Skills still run through the Phase 1 exec path (scope and strace, no bwrap): a skill script can read the user's files, though the daemon refuses it. Paths the owner lists in `readable` are visible to that server |
+| **Bypass** | The worker reaching a server directly | No non-broker tools in requests; servers are broker children; credentials only in the broker; the worker runs sandboxed, and its scope may call only the session and tool methods (§4.2) | Software outside CIM can still start its own servers; the owner's configs must not. A client CIM did not start (Claude Code through `cim broker mcp`, or `--no-sandbox`) is not sandboxed by CIM and keeps every method |
+| **Compromised worker process** | A flaw in the SDK or a dependency, triggered by a hostile tool result, runs code in the worker | Scope with limits; bwrap: home, runtime folder and other processes hidden, read-only filesystem, cgroup filesystem read-only; only the API credential in its environment; the daemon allows only session and tool methods on its own sessions, and logs every refusal | Until stage 2, the network is fully open, so it could send its API key or its tool results anywhere. It can call every tool its session exposes, as the model can. A refusal loop can grow the log (each refusal is one event) |
+| **Server reaching the user's secrets or the broker** (found in 3d) | A sandboxed server reads `~/.ssh` or another tool's credentials, or connects to the broker socket and approves itself | bwrap hides the home and runtime folders and shows back only what the server needs (§4.2); the daemon refuses clients inside a `cim-mcp-…` or `cim-skill-…` scope, and logs each refusal | Skills still run through the Phase 1 exec path (scope and strace, no bwrap): a skill script can read the user's files, though the daemon refuses it. Paths the owner lists in `readable` are visible to that server |
 
 ## 10. Testing and acceptance
 

@@ -5,6 +5,8 @@ live in the envelope (`ts`), not in the payloads, so `EventRecord` pairs the two
 
 - **Connection events** (`connection`, the connection id) sit under the connection's artefact.
 - **Worker events** (`session`) sit under the `monitor` artefact named `worker`.
+- **Broker events** (`broker.client_refused`: a client the daemon refused, named by its CIM
+  scope) have neither, and sit under the same `monitor` artefact.
 - **Content block:** the event log (`cim.connections.eventlog`) stores a redacted,
   size-capped copy of each payload. It adds `content`: an HMAC-SHA256 of the full payload as it
   was before redaction, the sizes, and where it redacted. An event built in code has
@@ -78,6 +80,9 @@ WorkerEndReason = Literal[
     "error",
     "interrupted",
     "worker_lost",
+]
+WorkerWarningCode = Literal[
+    "sandbox_disabled",  # `cim worker run --no-sandbox`: the worker ran outside its sandbox
 ]
 
 
@@ -249,6 +254,9 @@ class WorkerSessionStarted(_WorkerEvent):
     effort: str = Field(min_length=1)
     task: str = ""  # the stored copy is redacted and capped
     connections: list[str] = Field(default_factory=list)
+    # The CIM scope the client runs in, read by the daemon from the kernel (SO_PEERCRED and
+    # /proc/<pid>/cgroup): `cim-worker-….scope` for a sandboxed worker, None outside one.
+    scope: str | None = None
 
 
 class WorkerTurn(_WorkerEvent):
@@ -262,12 +270,27 @@ class WorkerTurn(_WorkerEvent):
     tool_calls: int = Field(default=0, ge=0)
 
 
+class WorkerWarning(_WorkerEvent):
+    event: Literal["worker.warning"] = "worker.warning"
+    warning: WorkerWarningCode
+    detail: str = ""
+
+
 class WorkerSessionEnded(_WorkerEvent):
     event: Literal["worker.session_ended"] = "worker.session_ended"
     reason: WorkerEndReason
     turns: int = Field(ge=0)
     input_tokens: int = Field(ge=0)
     output_tokens: int = Field(ge=0)
+    detail: str = ""
+
+
+class ClientRefused(_Base):
+    """The daemon refused a client in a CIM scope: at connect (`method` None), or one method."""
+
+    event: Literal["broker.client_refused"] = "broker.client_refused"
+    scope: str = Field(min_length=1)  # e.g. cim-worker-inv-….scope, cim-mcp-<id>-….scope
+    method: str | None = None
     detail: str = ""
 
 
@@ -289,8 +312,8 @@ ConnectionEvent = (
     | CallRefused
     | PolicyViolation
 )
-WorkerEvent = WorkerSessionStarted | WorkerTurn | WorkerSessionEnded
-BrokerEvent = Annotated[ConnectionEvent | WorkerEvent, Field(discriminator="event")]
+WorkerEvent = WorkerSessionStarted | WorkerTurn | WorkerWarning | WorkerSessionEnded
+BrokerEvent = Annotated[ConnectionEvent | WorkerEvent | ClientRefused, Field(discriminator="event")]
 BROKER_EVENT: TypeAdapter[BrokerEvent] = TypeAdapter(BrokerEvent)
 
 
@@ -307,5 +330,5 @@ def parse_event(payload: object) -> BrokerEvent:
 
 
 def connection_of(event: BrokerEvent) -> str | None:
-    """The connection an event belongs to, or None for a worker event."""
+    """The connection an event belongs to, or None for a worker or broker event."""
     return event.connection if isinstance(event, _Event) else None

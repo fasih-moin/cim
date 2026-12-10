@@ -84,11 +84,13 @@ _SCRIPT = """
 "use strict";
 const ACTIONS = document.body.dataset.actions === "1";
 const TOKEN = (document.querySelector('meta[name="cim-token"]') || {}).content || "";
-const BAD = ["connection.quarantined", "policy.violation", "call.refused", "call.error"];
-const WARN = ["connection.disconnected", "connection.process_exited"];
+const BAD = ["connection.quarantined", "policy.violation", "call.refused", "call.error",
+  "broker.client_refused"];
+const WARN = ["connection.disconnected", "connection.process_exited", "worker.warning"];
 const GOOD = ["connection.connected", "connection.approved"];
 const SHOWN = ["reason", "by", "trigger", "ok", "tool", "call_id", "is_error", "withheld",
-  "rule", "action", "manifest_hash", "turn", "model", "stop_reason", "detail"];
+  "rule", "action", "manifest_hash", "turn", "model", "stop_reason", "warning", "scope",
+  "method", "detail"];
 let selected = null;
 
 function el(tag, text, cls) {

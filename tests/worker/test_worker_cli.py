@@ -12,6 +12,8 @@ from typer.testing import CliRunner, Result
 
 from cim.cli import app
 from cim.connections.client import BrokerClient
+from cim.connections.events import WorkerSessionStarted, WorkerWarning
+from cim.connections.sandbox import LaunchPlan
 from cim.worker import cli as worker_cli
 from cim.worker.model import AnthropicModelClient, ScriptedModelClient, answer, refusal, tool_calls
 
@@ -48,12 +50,17 @@ def test_a_task_completes_and_prints_the_answer(
             await _approve(client)
             result = await _invoke(
                 "--task", "Echo hello.", "--connections", "fs", "--effort", "medium",
-                "--no-fallbacks", "--max-turns", "5", "--socket", str(s.sock),
+                "--no-fallbacks", "--max-turns", "5", "--socket", str(s.sock), "--no-sandbox",
             )  # fmt: skip
             assert result.exit_code == 0, result.output
-            first, answer_line = result.output.strip().splitlines()
+            first, answer_line = result.stdout.strip().splitlines()
             assert first.startswith("worker: completed after 2 turns (220 in, 50 out tokens)")
             assert answer_line == "hello back"
+            # Outside its sandbox: said on stderr, and logged by the broker as a warning.
+            assert result.stderr.strip() == worker_cli.NO_SANDBOX_WARNING
+            warned = s.events(WorkerWarning)
+            assert [w.warning for w in warned] == ["sandbox_disabled"]
+            assert [e.scope for e in s.events(WorkerSessionStarted)] == [None]
 
     anyio.run(body)
     assert asked == [("medium", False, None)]
@@ -67,7 +74,9 @@ def test_any_other_outcome_exits_1_with_the_reason(
     async def body() -> None:
         async with served(tmp_path) as s, BrokerClient.connect(s.sock) as client:
             await _approve(client)
-            result = await _invoke("--task", "x", "--connections", "fs", "--socket", str(s.sock))
+            result = await _invoke(
+                "--task", "x", "--connections", "fs", "--socket", str(s.sock), "--no-sandbox"
+            )  # fmt: skip
             assert result.exit_code == 1
             assert "worker: refusal after 1 turn" in result.output
             assert "declined (category: cyber)" in result.output
@@ -83,6 +92,11 @@ def test_usage_and_daemon_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         app, ["worker", "run", "--task", "x", "--socket", str(tmp_path / "none.sock")]
     )
     assert none.exit_code == 1 and "no broker daemon" in none.output
+    unsandboxed = runner.invoke(
+        app,
+        ["worker", "run", "--task", "x", "--socket", str(tmp_path / "none.sock"), "--no-sandbox"],
+    )
+    assert unsandboxed.exit_code == 1 and "worker run: " in unsandboxed.stderr
     monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
     monkeypatch.delenv("CIM_BROKER_SOCKET", raising=False)
     homeless = runner.invoke(app, ["worker", "run", "--task", "x"])
@@ -112,3 +126,166 @@ def test_the_real_model_is_the_one_decided() -> None:
     model = worker_cli.make_model("low", True, "key-for-this-test-only")
     assert isinstance(model, AnthropicModelClient)
     assert (model.model, model.effort, model.fallbacks) == ("claude-sonnet-5-5", "low", True)
+
+
+def _sandbox(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    code: int = 0,
+    bwrap: str | None = "/usr/bin/bwrap",
+    scopes: bool = True,
+) -> list[LaunchPlan]:
+    """Stub the machine: bwrap, the user session, and the runner (which records the plan)."""
+    plans: list[LaunchPlan] = []
+
+    def run(plan: LaunchPlan) -> int:
+        plans.append(plan)
+        return code
+
+    monkeypatch.setattr(worker_cli, "run_plan", run)
+    monkeypatch.setattr(worker_cli, "find_bwrap", lambda: bwrap)
+    monkeypatch.setattr(worker_cli, "scope_available", lambda: scopes)
+    return plans
+
+
+def _socket(tmp_path: Path) -> Path:
+    sock = tmp_path / "run" / "broker.sock"
+    sock.parent.mkdir()
+    sock.write_text("")
+    return sock
+
+
+def test_the_worker_is_sandboxed_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key = "sk-ant-fake-key-from-dotenv"  # gitleaks:allow (fake)
+    (tmp_path / "cim.toml").write_text('[worker.limits]\nmemory_max = "768M"\n')
+    (tmp_path / ".env").write_text(f"ANTHROPIC_API_KEY={key}\nCIM_SECRET_T=for-servers-only\n")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    sock = _socket(tmp_path)
+    plans = _sandbox(monkeypatch)
+    result = runner.invoke(
+        app,
+        [
+            "worker", "run", "--task", "Echo hello.", "--connections", "fs", "--effort", "high",
+            "--no-fallbacks", "--max-turns", "4", "--token-budget", "900",
+            "--config", str(tmp_path / "cim.toml"), "--socket", str(sock),
+        ],
+    )  # fmt: skip
+    assert result.exit_code == 0, result.output
+    assert result.output == ""  # the worker inside prints; nothing here
+    (plan,) = plans
+    argv = list(plan.argv)
+    assert "MemoryMax=768M" in argv
+    inner = argv[argv.index("-I") - 1 :]
+    assert inner[1:7] == ["-I", "-m", "cim", "worker", "run", "--in-sandbox"]
+    assert inner[7:] == [
+        "--task", "Echo hello.", "--connections", "fs", "--max-turns", "4",
+        "--token-budget", "900", "--effort", "high", "--no-fallbacks",
+        "--config", str((tmp_path / "cim.toml").resolve()), "--socket", str(sock),
+    ]  # fmt: skip
+    assert plan.env["ANTHROPIC_API_KEY"] == key  # from .env, through the environment only
+    assert all(key not in arg for arg in argv)
+    assert "CIM_SECRET_T" not in plan.env
+
+
+def test_the_worker_exit_code_and_a_missing_credential(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "token-from-the-environment")
+    sock = _socket(tmp_path)
+    plans = _sandbox(monkeypatch, code=1)
+    result = runner.invoke(app, ["worker", "run", "--task", "x", "--socket", str(sock)])
+    assert result.exit_code == 1
+    assert plans[0].env["ANTHROPIC_AUTH_TOKEN"] == "token-from-the-environment"
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN")
+    result = runner.invoke(app, ["worker", "run", "--task", "x", "--socket", str(sock)])
+    assert "cannot use an `ant auth login` profile" in result.stderr
+    assert not {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"} & set(plans[1].env)
+
+
+@pytest.mark.parametrize(
+    ("bwrap", "scopes", "message"),
+    [
+        (None, True, "bubblewrap (bwrap), which is not installed"),
+        ("/usr/bin/bwrap", False, "no systemd user session"),
+    ],
+)
+def test_no_sandbox_means_no_worker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bwrap: str | None,
+    scopes: bool,
+    message: str,
+) -> None:
+    plans = _sandbox(monkeypatch, bwrap=bwrap, scopes=scopes)
+    sock = _socket(tmp_path)
+    result = runner.invoke(app, ["worker", "run", "--task", "x", "--socket", str(sock)])
+    assert result.exit_code == 2
+    assert message in result.stderr and "--no-sandbox for development only" in result.stderr
+    assert plans == []  # never run without the sandbox
+
+
+def test_in_sandbox_is_refused_outside_a_worker_scope(tmp_path: Path) -> None:
+    sock = _socket(tmp_path)
+    result = runner.invoke(
+        app, ["worker", "run", "--task", "x", "--socket", str(sock), "--in-sandbox"]
+    )
+    assert result.exit_code == 2 and "not a cim-worker scope" in result.stderr
+
+
+def test_inside_the_sandbox_the_credential_comes_from_the_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked = _scripted(monkeypatch, answer("done"))
+    monkeypatch.setattr(worker_cli, "in_worker_scope", lambda: True)
+    (tmp_path / "cim.toml").write_text("")
+    (tmp_path / ".env").write_text("ANTHROPIC_API_KEY=must-not-be-read-inside\n")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+
+    async def body() -> None:
+        async with served(tmp_path) as s:
+            result = await _invoke(
+                "--task", "x", "--socket", str(s.sock), "--in-sandbox",
+                "--config", str(tmp_path / "cim.toml"),
+            )  # fmt: skip
+            assert result.exit_code == 0, result.output
+            assert result.stderr == ""  # no warning: this is the sandbox
+            assert s.events(WorkerWarning) == []
+
+    anyio.run(body)
+    assert asked == [("low", True, None)]
+
+
+def test_worker_credentials(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("ANTHROPIC_API_KEY=from-dotenv\n")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    both = {"ANTHROPIC_API_KEY": "k", "ANTHROPIC_AUTH_TOKEN": "t", "OTHER": "o"}
+    assert worker_cli.worker_credentials(both, dotenv) == {
+        "ANTHROPIC_API_KEY": "k",
+        "ANTHROPIC_AUTH_TOKEN": "t",
+    }
+    assert worker_cli.worker_credentials({"ANTHROPIC_API_KEY": " "}, dotenv) == {
+        "ANTHROPIC_API_KEY": "from-dotenv"
+    }
+    assert worker_cli.worker_credentials({}, tmp_path / "none.env") == {}
+
+
+def test_ctrl_c_outside_the_sandbox_exits_130(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _scripted(monkeypatch, answer("x"))
+
+    def interrupted(*_args: Any) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(worker_cli.anyio, "run", interrupted)
+    result = runner.invoke(
+        app, ["worker", "run", "--task", "x", "--socket", str(tmp_path / "s"), "--no-sandbox"]
+    )
+    assert result.exit_code == 130 and "worker: interrupted" in result.stderr

@@ -11,6 +11,12 @@ its clients. It holds every server process and credential, and the clients hold 
   for a skill run) is refused too, although it is the same user: a server must never approve
   itself or call other connections. The sandbox already hides the socket from servers; this is
   the second line.
+- A client inside a sandboxed worker's scope (`cim-worker-…`, `cim worker run`) may call only
+  `WORKER_METHODS`: start, record and end its own sessions, list the tools and call them.
+  Everything else (`connections.approve`, `connections.connect`, `broker.stop`, ...) is
+  forbidden, and so is a session it did not start: a worker must never approve, connect,
+  reload or stop anything, or act in another client's session.
+- Every refusal of a client in a CIM scope is logged (`broker.client_refused`).
 - A stale socket file is removed at start-up; a daemon that is already listening is never
   replaced.
 
@@ -26,7 +32,8 @@ Methods:
   `connections.disconnect {id, detail?}`, `connections.review {id}`,
   `connections.approve {id, manifest_hash}`, `connections.reload` (read `connections.toml`
   again and log what was added, changed or removed)
-- `sessions.start {connections?, model?, effort?, task?}`,
+- `sessions.start {connections?, model?, effort?, task?, sandbox?}` (`sandbox: "disabled"`
+  from `cim worker run --no-sandbox` logs a `worker.warning`),
   `sessions.turn {session, model, stop_reason, input_tokens, output_tokens, cache_read_tokens?,
   tool_calls?}`, `sessions.end {session, outcome?, detail?}`: with `model`, a worker model's
   session, whose start, turns and end are logged
@@ -49,7 +56,7 @@ import socket
 import struct
 import threading
 from collections.abc import Callable, Mapping
-from dataclasses import asdict
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, get_args
 
@@ -71,7 +78,13 @@ SOCKET_ENV = "CIM_BROKER_SOCKET"
 MAX_FRAME = 4 * 1024 * 1024
 ANCHOR_INTERVAL_S = 600.0
 MAX_HISTORY = 500
-CIM_SCOPE = re.compile(r"^cim-(mcp|skill)-[^/]*\.scope$")
+CIM_SCOPE = re.compile(r"^cim-(mcp|skill|worker)-[^/]*\.scope$")
+WORKER_SCOPE_PREFIX = "cim-worker-"
+# What a client in a `cim-worker-…` scope may call. The last three only on its own sessions.
+WORKER_METHODS = frozenset(
+    {"sessions.start", "sessions.turn", "sessions.end", "tools.list", "tools.call"}
+)
+OWN_SESSION_METHODS = frozenset({"sessions.turn", "sessions.end", "tools.call"})
 
 PARSE_ERROR = -32700
 INVALID_REQUEST = -32600
@@ -83,6 +96,18 @@ FORBIDDEN = -32001
 
 class DaemonError(RuntimeError):
     """The daemon cannot start (another one is running, the folder is not private, ...)."""
+
+
+@dataclass
+class _Client:
+    """One client connection: its CIM scope, if any, and the sessions it started."""
+
+    scope: str | None = None
+    started: set[str] = field(default_factory=set)
+
+    @property
+    def worker(self) -> bool:
+        return self.scope is not None and self.scope.startswith(WORKER_SCOPE_PREFIX)
 
 
 class _RequestError(Exception):
@@ -114,7 +139,11 @@ def peer_uid(sock: socket.socket) -> int:
 
 
 def scope_in_cgroup(text: str) -> str | None:
-    """The CIM scope named in a `/proc/<pid>/cgroup` text, if the process runs in one."""
+    """The CIM scope named in a `/proc/<pid>/cgroup` text, if the process runs in one.
+
+    The outermost one wins: a process that made a cgroup of its own inside its scope is still
+    judged by the scope CIM put it in.
+    """
     for line in text.splitlines():
         _hierarchy, _, rest = line.partition(":")
         _controllers, _, path = rest.partition(":")
@@ -125,7 +154,7 @@ def scope_in_cgroup(text: str) -> str | None:
 
 
 def cim_scope_of(pid: int) -> str | None:
-    """The CIM scope process `pid` runs in (an MCP server or a skill run), if any."""
+    """The CIM scope process `pid` runs in (an MCP server, a skill run, a worker), if any."""
     try:
         return scope_in_cgroup(Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8"))
     except OSError:
@@ -192,15 +221,13 @@ class Daemon:
                     stream, _error(None, FORBIDDEN, "only the daemon's own user may connect")
                 )
                 return
-            scope = cim_scope_of(pid)
-            if scope is not None:
-                await _send(
-                    stream,
-                    _error(None, FORBIDDEN, f"a process CIM runs ({scope}) may not use the broker"),
-                )
+            client = _Client(scope=cim_scope_of(pid))
+            if client.scope is not None and not client.worker:
+                message = f"a process CIM runs ({client.scope}) may not use the broker"
+                self.broker.client_refused(client.scope, detail=message)
+                await _send(stream, _error(None, FORBIDDEN, message))
                 return
             reader = BufferedByteReceiveStream(stream)
-            started: set[str] = set()
             try:
                 while True:
                     try:
@@ -214,7 +241,7 @@ class Daemon:
                         return
                     if not line.strip():
                         continue
-                    reply, subscribed = await self._reply(line, started)
+                    reply, subscribed = await self._reply(line, client)
                     await _send(stream, reply)
                     if self._stop_after_reply:  # the caller has its answer: now stop
                         self.stop.set()
@@ -223,7 +250,7 @@ class Daemon:
                         await self._stream_events(stream)
                         return
             finally:
-                for session in sorted(started & set(self.broker.sessions)):
+                for session in sorted(client.started & set(self.broker.sessions)):
                     with anyio.CancelScope(shield=True):
                         await self.broker.end_session(session, reason="worker_lost")
                         await anyio.to_thread.run_sync(self.anchor)
@@ -242,7 +269,7 @@ class Daemon:
                 except (anyio.BrokenResourceError, anyio.ClosedResourceError):
                     return
 
-    async def _reply(self, line: bytes, started: set[str]) -> tuple[dict[str, Any], bool]:
+    async def _reply(self, line: bytes, client: _Client) -> tuple[dict[str, Any], bool]:
         try:
             request = json.loads(line)
         except (ValueError, UnicodeDecodeError):
@@ -257,15 +284,31 @@ class Daemon:
         handler = self._methods().get(method)
         if handler is None:
             return _error(rid, METHOD_NOT_FOUND, f"no method {method!r}"), False
+        forbidden = self._forbidden(client, method, params)
+        if forbidden is not None:
+            assert client.scope is not None  # only a client in a CIM scope is ever forbidden
+            self.broker.client_refused(client.scope, method=method, detail=forbidden)
+            return _error(rid, FORBIDDEN, forbidden), False
         try:
-            result = await handler(params, started)
+            result = await handler(params, client)
         except _RequestError as exc:
             return _error(rid, exc.code, str(exc)), False
         except (BrokerError, KeyError) as exc:
             return _error(rid, REFUSED, str(exc).strip("'\"")), False
         return {"jsonrpc": "2.0", "id": rid, "result": result}, method == "events.subscribe"
 
-    def _methods(self) -> dict[str, Callable[[dict[str, Any], set[str]], Any]]:
+    @staticmethod
+    def _forbidden(client: _Client, method: str, params: dict[str, Any]) -> str | None:
+        """Why `client` may not call `method`, or None if it may."""
+        if not client.worker:
+            return None
+        if method not in WORKER_METHODS:
+            return f"a sandboxed worker ({client.scope}) may not call {method}"
+        if method in OWN_SESSION_METHODS and params.get("session") not in client.started:
+            return f"a sandboxed worker ({client.scope}) may act only in a session it started"
+        return None
+
+    def _methods(self) -> dict[str, Callable[[dict[str, Any], _Client], Any]]:
         return {
             "broker.status": self._status,
             "broker.stop": self._stop,
@@ -286,7 +329,7 @@ class Daemon:
             "events.subscribe": self._subscribe,
         }
 
-    async def _status(self, _params: dict[str, Any], _started: set[str]) -> dict[str, Any]:
+    async def _status(self, _params: dict[str, Any], _client: _Client) -> dict[str, Any]:
         counts: dict[str, int] = {}
         for state in self.broker.registry:
             counts[state.status.value] = counts.get(state.status.value, 0) + 1
@@ -298,14 +341,14 @@ class Daemon:
             "sessions": len(self.broker.sessions),
         }
 
-    async def _stop(self, _params: dict[str, Any], _started: set[str]) -> dict[str, Any]:
+    async def _stop(self, _params: dict[str, Any], _client: _Client) -> dict[str, Any]:
         self._stop_after_reply = True  # set once the reply is sent, or it is cut off
         return {"stopping": True}
 
-    async def _list(self, _params: dict[str, Any], _started: set[str]) -> list[dict[str, Any]]:
+    async def _list(self, _params: dict[str, Any], _client: _Client) -> list[dict[str, Any]]:
         return [state_json(state) for state in self.broker.registry]
 
-    async def _one(self, params: dict[str, Any], _started: set[str]) -> dict[str, Any]:
+    async def _one(self, params: dict[str, Any], _client: _Client) -> dict[str, Any]:
         cid = _text(params, "id")
         if cid not in self.broker.registry:
             raise _RequestError(REFUSED, f"no connection {cid!r}")
@@ -314,7 +357,7 @@ class Daemon:
         found["thresholds"] = self.broker.config.thresholds(cid).model_dump() if configured else {}
         return found
 
-    async def _history(self, params: dict[str, Any], _started: set[str]) -> list[dict[str, Any]]:
+    async def _history(self, params: dict[str, Any], _client: _Client) -> list[dict[str, Any]]:
         cid = _text(params, "id") if "id" in params else None
         if cid is not None and cid not in self.broker.registry:
             raise _RequestError(REFUSED, f"no connection {cid!r}")
@@ -326,7 +369,7 @@ class Daemon:
             records = [r for r in records if connection_of(r.event) == cid]
         return [record.model_dump(mode="json") for record in records[-limit:]]
 
-    async def _reload(self, _params: dict[str, Any], _started: set[str]) -> dict[str, Any]:
+    async def _reload(self, _params: dict[str, Any], _client: _Client) -> dict[str, Any]:
         if self._reload_config is None:
             raise _RequestError(REFUSED, "this daemon was not started from a connections file")
         try:
@@ -335,23 +378,23 @@ class Daemon:
             raise _RequestError(REFUSED, f"connections.toml not reloaded: {exc}") from None
         return await self.broker.reload(config)
 
-    async def _connect(self, params: dict[str, Any], _started: set[str]) -> dict[str, Any]:
+    async def _connect(self, params: dict[str, Any], _client: _Client) -> dict[str, Any]:
         return state_json(await self.broker.connect(_text(params, "id")))
 
-    async def _disconnect(self, params: dict[str, Any], _started: set[str]) -> dict[str, Any]:
+    async def _disconnect(self, params: dict[str, Any], _client: _Client) -> dict[str, Any]:
         detail = params.get("detail", "")
         if not isinstance(detail, str):
             raise _RequestError(INVALID_PARAMS, "detail must be text")
         return state_json(await self.broker.disconnect(_text(params, "id"), detail=detail))
 
-    async def _review(self, params: dict[str, Any], _started: set[str]) -> dict[str, Any]:
+    async def _review(self, params: dict[str, Any], _client: _Client) -> dict[str, Any]:
         return asdict(await self.broker.review(_text(params, "id")))
 
-    async def _approve(self, params: dict[str, Any], _started: set[str]) -> dict[str, Any]:
+    async def _approve(self, params: dict[str, Any], _client: _Client) -> dict[str, Any]:
         state = await self.broker.approve(_text(params, "id"), _text(params, "manifest_hash"))
         return state_json(state)
 
-    async def _session_start(self, params: dict[str, Any], started: set[str]) -> dict[str, Any]:
+    async def _session_start(self, params: dict[str, Any], client: _Client) -> dict[str, Any]:
         wanted = params.get("connections", [])
         if not isinstance(wanted, list) or not all(isinstance(c, str) for c in wanted):
             raise _RequestError(INVALID_PARAMS, "connections must be a list of ids")
@@ -360,13 +403,21 @@ class Daemon:
         task = params.get("task", "")
         if not isinstance(task, str):
             raise _RequestError(INVALID_PARAMS, "task must be text")
+        sandbox = params.get("sandbox")
+        if sandbox not in (None, "disabled"):
+            raise _RequestError(INVALID_PARAMS, 'sandbox may only be "disabled"')
         session, states = await self.broker.start_session(
-            wanted, model=model, effort=effort, task=task
+            wanted,
+            model=model,
+            effort=effort,
+            task=task,
+            scope=client.scope,
+            sandbox_disabled=sandbox == "disabled",
         )
-        started.add(session)
+        client.started.add(session)
         return {"session": session, "connections": {c: state_json(s) for c, s in states.items()}}
 
-    async def _session_turn(self, params: dict[str, Any], _started: set[str]) -> dict[str, Any]:
+    async def _session_turn(self, params: dict[str, Any], _client: _Client) -> dict[str, Any]:
         turn = self.broker.record_turn(
             _text(params, "session"),
             model=_text(params, "model"),
@@ -378,7 +429,7 @@ class Daemon:
         )
         return {"turn": turn}
 
-    async def _session_end(self, params: dict[str, Any], started: set[str]) -> dict[str, Any]:
+    async def _session_end(self, params: dict[str, Any], client: _Client) -> dict[str, Any]:
         session = _text(params, "session")
         if session not in self.broker.sessions:
             raise _RequestError(REFUSED, f"no session {session!r}")
@@ -389,14 +440,14 @@ class Daemon:
         if not isinstance(detail, str):
             raise _RequestError(INVALID_PARAMS, "detail must be text")
         await self.broker.end_session(session, outcome=outcome, detail=detail)
-        started.discard(session)
+        client.started.discard(session)
         anchored = await anyio.to_thread.run_sync(self.anchor)
         return {"ended": session, "anchored": anchored}
 
-    async def _tools(self, _params: dict[str, Any], _started: set[str]) -> list[dict[str, Any]]:
+    async def _tools(self, _params: dict[str, Any], _client: _Client) -> list[dict[str, Any]]:
         return [asdict(tool) for tool in self.broker.tools()]
 
-    async def _call(self, params: dict[str, Any], _started: set[str]) -> dict[str, Any]:
+    async def _call(self, params: dict[str, Any], _client: _Client) -> dict[str, Any]:
         session = _text(params, "session")
         if session not in self.broker.sessions:
             raise _RequestError(REFUSED, f"no session {session!r}; start one with sessions.start")
@@ -409,10 +460,10 @@ class Daemon:
         )
         return asdict(result)
 
-    async def _anchor(self, _params: dict[str, Any], _started: set[str]) -> dict[str, Any] | None:
+    async def _anchor(self, _params: dict[str, Any], _client: _Client) -> dict[str, Any] | None:
         return await anyio.to_thread.run_sync(self.anchor)
 
-    async def _subscribe(self, _params: dict[str, Any], _started: set[str]) -> dict[str, Any]:
+    async def _subscribe(self, _params: dict[str, Any], _client: _Client) -> dict[str, Any]:
         return {"subscribed": True}
 
 

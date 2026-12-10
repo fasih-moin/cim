@@ -1,7 +1,8 @@
 """The worker's tool loop: one task, as one session on the broker (design §8).
 
-1. `sessions.start` with the model, effort, task and connections. The broker logs the start
-   and connects what is not open. A connection that does not end up `connected` (it awaits
+1. `sessions.start` with the model, effort, task and connections (and `sandbox: "disabled"`
+   when the worker runs outside its sandbox). The broker logs the start and connects what
+   is not open. A connection that does not end up `connected` (it awaits
    approval, drifted, or failed) stops the task before the model is asked anything.
 2. `tools.list`, once: the tools of the session's connections (or every exposed tool when no
    connection is named). The list stays fixed for the session (decision D10), which also keeps
@@ -100,14 +101,20 @@ async def run_task(
     *,
     connections: Sequence[str] = (),
     settings: WorkerSettings | None = None,
+    sandbox_disabled: bool = False,
 ) -> WorkerResult:
     """Run `task` with the broker's tools; see the module docstring."""
     settings = settings or WorkerSettings()
     wanted = list(dict.fromkeys(connections))
-    started = await broker.request(
-        "sessions.start",
-        {"connections": wanted, "model": model.model, "effort": model.effort, "task": task},
-    )
+    params: dict[str, Any] = {
+        "connections": wanted,
+        "model": model.model,
+        "effort": model.effort,
+        "task": task,
+    }
+    if sandbox_disabled:
+        params["sandbox"] = "disabled"
+    started = await broker.request("sessions.start", params)
     session = str(started["session"])
     run = _Run(broker, model, session, settings)
     outcome: WorkerEndReason = "error"

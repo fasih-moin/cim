@@ -27,6 +27,7 @@ from cim.connections.daemon import (
     serve_broker,
 )
 from cim.connections.eventlog import EventLog, read_anchors
+from cim.connections.events import ClientRefused, WorkerSessionStarted, WorkerWarning
 
 
 @asynccontextmanager
@@ -251,11 +252,133 @@ def test_default_socket_path() -> None:
 
 def test_a_process_cim_runs_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     async def body() -> None:
-        async with daemon(tmp_path) as (sock, _broker, _stop):
+        async with daemon(tmp_path) as (sock, broker, _stop):
             monkeypatch.setattr(daemon_module, "cim_scope_of", lambda _pid: "cim-mcp-fs-1.scope")
             refused = await _raw(sock, b'{"jsonrpc": "2.0", "id": 1, "method": "broker.status"}\n')
             assert refused["error"]["code"] == -32001
             assert "a process CIM runs (cim-mcp-fs-1.scope)" in refused["error"]["message"]
+            logged = [r.event for r in broker.log.records() if isinstance(r.event, ClientRefused)]
+            assert [(e.scope, e.method) for e in logged] == [("cim-mcp-fs-1.scope", None)]
+            assert "a process CIM runs" in logged[0].detail
+
+    anyio.run(body)
+
+
+WORKER_SCOPE = "cim-worker-inv-0123456789ab.scope"
+FORBIDDEN_TO_WORKERS = [
+    ("connections.approve", {"id": "fs", "manifest_hash": "0" * 64}),
+    ("connections.connect", {"id": "mail"}),
+    ("connections.reload", {}),
+    ("connections.review", {"id": "fs"}),
+    ("connections.disconnect", {"id": "fs"}),
+    ("connections.list", {}),
+    ("connections.status", {"id": "fs"}),
+    ("connections.history", {}),
+    ("events.subscribe", {}),
+    ("log.anchor", {}),
+    ("broker.status", {}),
+    ("broker.stop", {}),
+]
+
+
+async def _approve_fs(sock: Path) -> None:
+    async with BrokerClient.connect(sock) as client:
+        await client.request("connections.connect", {"id": "fs"})
+        review = await client.request("connections.review", {"id": "fs"})
+        await client.request(
+            "connections.approve", {"id": "fs", "manifest_hash": review["manifest_hash"]}
+        )
+
+
+def test_a_sandboxed_worker_may_only_run_its_own_sessions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def body() -> None:
+        async with daemon(tmp_path) as (sock, broker, _stop):
+            await _approve_fs(sock)
+            async with BrokerClient.connect(sock) as owner:
+                other = (await owner.request("sessions.start", {"connections": ["fs"]}))["session"]
+                monkeypatch.setattr(daemon_module, "cim_scope_of", lambda _pid: WORKER_SCOPE)
+                async with BrokerClient.connect(sock) as worker:
+                    started = await worker.request(
+                        "sessions.start", {"connections": ["fs"], "model": "m", "task": "t"}
+                    )
+                    own = started["session"]
+                    assert started["connections"]["fs"]["status"] == "connected"
+                    assert "mcp__fs__echo" in {
+                        t["name"] for t in await worker.request("tools.list")
+                    }
+                    called = await worker.request(
+                        "tools.call",
+                        {"session": own, "name": "mcp__fs__echo", "arguments": {"text": "hi"}},
+                    )
+                    assert not called["is_error"]
+                    turn = {
+                        "model": "m", "stop_reason": "end_turn",
+                        "input_tokens": 1, "output_tokens": 1,
+                    }  # fmt: skip
+                    assert (await worker.request("sessions.turn", {"session": own, **turn}))[
+                        "turn"
+                    ] == 1
+                    for method, params in [
+                        *FORBIDDEN_TO_WORKERS,
+                        ("tools.call", {"session": other, "name": "mcp__fs__echo"}),
+                        ("sessions.turn", {"session": other, **turn}),
+                        ("sessions.end", {"session": other}),
+                        ("tools.call", {"name": "mcp__fs__echo"}),
+                    ]:
+                        with pytest.raises(BrokerClientError) as refused:
+                            await worker.request(method, params)
+                        assert refused.value.code == -32001, method
+                        assert WORKER_SCOPE in str(refused.value)
+                    with pytest.raises(BrokerClientError) as unknown:
+                        await worker.request("connections.nothing")
+                    assert unknown.value.code == -32601
+                    await worker.request("sessions.end", {"session": own, "outcome": "completed"})
+                monkeypatch.undo()
+                # Nothing a refused call asked for happened.
+                assert (await owner.request("broker.status"))["sessions"] == 1
+                states = {c["id"]: c["status"] for c in await owner.request("connections.list")}
+                assert states["fs"] == "connected" and states["mail"] != "connected"
+                await owner.request("sessions.end", {"session": other})
+            events = [r.event for r in broker.log.records()]
+            refusals = [e for e in events if isinstance(e, ClientRefused)]
+            assert [e.method for e in refusals] == [
+                *(m for m, _p in FORBIDDEN_TO_WORKERS),
+                "tools.call",
+                "sessions.turn",
+                "sessions.end",
+                "tools.call",
+            ]
+            assert {e.scope for e in refusals} == {WORKER_SCOPE}
+            assert "may not call connections.approve" in refusals[0].detail
+            assert "only in a session it started" in refusals[-1].detail
+            scopes = [e.scope for e in events if isinstance(e, WorkerSessionStarted)]
+            assert scopes == [WORKER_SCOPE]
+
+    anyio.run(body)
+
+
+def test_a_worker_without_its_sandbox_is_logged_with_a_warning(tmp_path: Path) -> None:
+    async def body() -> None:
+        async with daemon(tmp_path) as (sock, broker, _stop):
+            async with BrokerClient.connect(sock) as client:
+                with pytest.raises(BrokerClientError) as bad:
+                    await client.request("sessions.start", {"model": "m", "sandbox": "off"})
+                assert bad.value.code == -32602
+                started = await client.request(
+                    "sessions.start", {"model": "m", "sandbox": "disabled"}
+                )
+                plain = await client.request("sessions.start", {"model": "m"})
+            events = [r.event for r in broker.log.records()]
+            warned = [e for e in events if isinstance(e, WorkerWarning)]
+            assert [(e.session, e.warning) for e in warned] == [
+                (started["session"], "sandbox_disabled")
+            ]
+            assert "--no-sandbox" in warned[0].detail
+            begun = [e for e in events if isinstance(e, WorkerSessionStarted)]
+            assert [e.session for e in begun] == [started["session"], plain["session"]]
+            assert {e.scope for e in begun} == {None}
 
     anyio.run(body)
 
@@ -274,6 +397,14 @@ def test_a_process_cim_runs_is_refused(tmp_path: Path, monkeypatch: pytest.Monke
         ("0::/user.slice/user@1000.service/app.slice/app-org.gnome.Terminal.scope\n", None),
         ("0::/user.slice/user@1000.service/app.slice/cim-mcp-x.service\n", None),
         ("12:memory:/cim-mcp-old-v1.scope\n0::/\n", "cim-mcp-old-v1.scope"),
+        (
+            "0::/user.slice/user@1000.service/app.slice/cim-worker-inv-1a2b.scope\n",
+            "cim-worker-inv-1a2b.scope",
+        ),
+        (  # a cgroup made inside a scope: the scope CIM put it in wins
+            "0::/user.slice/app.slice/cim-mcp-fs-1.scope/cim-worker-x.scope\n",
+            "cim-mcp-fs-1.scope",
+        ),
         ("", None),
     ],
 )

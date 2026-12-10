@@ -85,6 +85,7 @@ from cim.connections.events import (
     CallRefused,
     CallRequest,
     CallResponse,
+    ClientRefused,
     Connected,
     ConnectionAdded,
     ConnectionRemoved,
@@ -106,6 +107,7 @@ from cim.connections.events import (
     WorkerSessionEnded,
     WorkerSessionStarted,
     WorkerTurn,
+    WorkerWarning,
 )
 from cim.connections.manifest import ManifestError, identity, manifest, manifest_hash, tool_hashes
 from cim.connections.mcp_client import (
@@ -486,11 +488,15 @@ class Broker:
         model: str | None = None,
         effort: str = "default",
         task: str = "",
+        scope: str | None = None,
+        sandbox_disabled: bool = False,
     ) -> tuple[str, dict[str, ConnectionState]]:
         """A new session; connects each of `connections` that is not open yet.
 
         With `model`, it is a worker model's session: `worker.session_started` is logged (the
-        task text redacted like any event), then each turn (`record_turn`) and its end.
+        task text redacted like any event, `scope` the CIM scope the client runs in), then
+        each turn (`record_turn`) and its end. `sandbox_disabled` (the worker says it runs
+        outside its sandbox) adds a `worker.warning`.
         """
         wanted = list(connections)
         session = f"sess-{uuid.uuid4().hex[:12]}"
@@ -499,9 +505,23 @@ class Broker:
         if model is not None:
             self._record(
                 WorkerSessionStarted(
-                    session=session, model=model, effort=effort, task=task, connections=wanted
+                    session=session,
+                    model=model,
+                    effort=effort,
+                    task=task,
+                    connections=wanted,
+                    scope=scope,
                 )
             )
+            if sandbox_disabled:
+                self._record(
+                    WorkerWarning(
+                        session=session,
+                        warning="sandbox_disabled",
+                        detail="cim worker run --no-sandbox: the worker runs outside a "
+                        "sandbox, with the user's files and the network",
+                    )
+                )
         states: dict[str, ConnectionState] = {}
         for cid in wanted:
             state = self.registry.get(cid) if cid in self.registry else None
@@ -511,6 +531,10 @@ class Broker:
             else:
                 states[cid] = state
         return session, states
+
+    def client_refused(self, scope: str, *, method: str | None = None, detail: str = "") -> None:
+        """Log that the daemon refused a client in a CIM scope (`method` None: at connect)."""
+        self._record(ClientRefused(scope=scope, method=method, detail=detail))
 
     def record_turn(
         self,

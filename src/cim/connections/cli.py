@@ -251,6 +251,8 @@ COLOURS = {
     "connection.disconnected": "yellow",
     "connection.process_exited": "yellow",
     "worker.session_ended": "cyan",
+    "worker.warning": "yellow",
+    "broker.client_refused": "red",
 }
 SHOWN = (
     "reason",
@@ -269,6 +271,9 @@ SHOWN = (
     "model",
     "stop_reason",
     "timeout",
+    "warning",
+    "scope",
+    "method",
     "detail",
 )
 
