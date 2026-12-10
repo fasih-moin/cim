@@ -33,12 +33,15 @@ systemd-run --user --scope --quiet --collect --unit=cim-mcp-<id>-<inv>
   command (for a program in a Python virtual environment, that environment and the interpreter
   it was made from), its `cwd`, and the connection's `readable` paths. Its fresh `HOME` and
   `writable` paths are then mounted read-write on top.
+
+The pieces (`scope_command`, `launch_env`, `bwrap_command`, `program_paths`, `visible`) are
+shared: `cim.worker.sandbox` builds the worker's sandbox from the same ones.
 """
 
 from __future__ import annotations
 
 import shutil
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -110,37 +113,28 @@ def plan_launch(
 
     unit = unit_name("mcp", connection.id, invocation_id)
     server_env = {"PATH": BASE_PATH, "HOME": str(home), "LANG": "C.UTF-8", **declared_env}
-    launch_env = {
-        **server_env,
-        **{key: host_env[key] for key in LAUNCHER_ONLY if key in host_env},
-    }
-    added = set(DEFAULT_INHERITED_ENV_VARS) | set(LAUNCHER_ONLY) | set(SYSTEMD_ADDED)
-    drop = sorted(added - set(server_env))
     limits = connection.limits
-    argv: list[str] = [
-        "systemd-run",
-        "--user",
-        "--scope",
-        "--quiet",
-        "--collect",
-        f"--unit={unit}",
-        "-p",
-        f"MemoryMax={limits.memory_max}",
-        "-p",
-        f"TasksMax={limits.tasks_max}",
-        "-p",
-        f"CPUQuota={limits.cpu_quota}",
-        "--",
-        "env",
-        *(f"--unset={name}" for name in drop),
-        "--",
-    ]
+    argv = scope_command(
+        unit,
+        memory_max=limits.memory_max,
+        tasks_max=limits.tasks_max,
+        cpu_quota=limits.cpu_quota,
+        child_env=server_env,
+    )
     if bwrap is not None:
-        argv += _bwrap(bwrap, connection, home, hidden_roots(host_env))
+        hidden = hidden_roots(host_env)
+        argv += bwrap_command(
+            bwrap,
+            network=connection.network,
+            hidden=hidden,
+            shown=shown_paths(connection, hidden),
+            writable=(home, *connection.writable),
+            chdir=connection.cwd or home,
+        )
     argv += connection.command
     return LaunchPlan(
         argv=tuple(argv),
-        env=launch_env,
+        env=launch_env(server_env, host_env),
         cwd=connection.cwd,
         unit=unit,
         home=home,
@@ -149,6 +143,75 @@ def plan_launch(
         # bwrap sets PWD to the folder it starts the server in.
         server_env_names=tuple(sorted({*server_env, *(["PWD"] if bwrap is not None else [])})),
     )
+
+
+def scope_command(
+    unit: str, *, memory_max: str, tasks_max: int, cpu_quota: str, child_env: Mapping[str, str]
+) -> list[str]:
+    """`systemd-run … --unit=<unit> -p <limits> -- env --unset=… --`: what starts the scope.
+
+    `env --unset` removes everything the child must not have that is not in `child_env`: what
+    only `systemd-run` needed, what systemd adds to every unit, and what the MCP SDK adds.
+    """
+    added = set(DEFAULT_INHERITED_ENV_VARS) | set(LAUNCHER_ONLY) | set(SYSTEMD_ADDED)
+    drop = sorted(added - set(child_env))
+    return [
+        "systemd-run",
+        "--user",
+        "--scope",
+        "--quiet",
+        "--collect",
+        f"--unit={unit}",
+        "-p",
+        f"MemoryMax={memory_max}",
+        "-p",
+        f"TasksMax={tasks_max}",
+        "-p",
+        f"CPUQuota={cpu_quota}",
+        "--",
+        "env",
+        *(f"--unset={name}" for name in drop),
+        "--",
+    ]
+
+
+def launch_env(child_env: Mapping[str, str], host_env: Mapping[str, str]) -> dict[str, str]:
+    """The environment `systemd-run` starts with: the child's, plus what it needs itself."""
+    return {**child_env, **{key: host_env[key] for key in LAUNCHER_ONLY if key in host_env}}
+
+
+def bwrap_command(
+    bwrap: str,
+    *,
+    network: bool,
+    hidden: tuple[Path, ...],
+    shown: tuple[Path, ...],
+    writable: tuple[Path, ...] = (),
+    chdir: Path,
+    own_pids: bool = False,
+    dirs: tuple[Path, ...] = (),
+) -> list[str]:
+    """`bwrap … --`: a read-only root, private `/tmp`, `hidden` emptied, `shown` read-only.
+
+    `writable` paths are mounted read-write on top, `dirs` are made inside the sandbox (after
+    `/tmp` and the hidden folders are emptied), and `own_pids` gives it its own process list.
+    """
+    args = [bwrap, "--die-with-parent", "--new-session"]
+    if own_pids:
+        args.append("--unshare-pid")
+    if not network:
+        args.append("--unshare-net")
+    args += ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
+    for root in hidden:
+        args += ["--tmpfs", str(root)]
+    for path in dirs:
+        args += ["--dir", str(path)]
+    for path in shown:
+        args += ["--ro-bind", str(path), str(path)]
+    for path in writable:
+        args += ["--bind", str(path), str(path)]
+    args += ["--chdir", str(chdir), "--"]
+    return args
 
 
 def hidden_roots(host_env: Mapping[str, str]) -> tuple[Path, ...]:
@@ -164,7 +227,8 @@ def hidden_roots(host_env: Mapping[str, str]) -> tuple[Path, ...]:
     return tuple(found)
 
 
-def _under(path: Path, roots: tuple[Path, ...]) -> bool:
+def under(path: Path, roots: tuple[Path, ...]) -> bool:
+    """True if `path` is one of `roots` or inside one."""
     return any(path == root or path.is_relative_to(root) for root in roots)
 
 
@@ -190,10 +254,11 @@ def _interpreter_of(venv: Path) -> Path | None:
     return None
 
 
-def shown_paths(connection: McpStdioConnection, hidden: tuple[Path, ...]) -> tuple[Path, ...]:
-    """What, under the hidden folders, the server needs to see (read-only)."""
-    wanted: list[Path] = [*connection.readable]
-    for arg in connection.command:
+def program_paths(command: Sequence[str]) -> list[Path]:
+    """What the absolute paths in `command` need: for a program in a Python virtual
+    environment, that environment and the interpreter it was made from."""
+    wanted: list[Path] = []
+    for arg in command:
         if not arg.startswith("/"):
             continue
         path = Path(arg)
@@ -207,28 +272,23 @@ def shown_paths(connection: McpStdioConnection, hidden: tuple[Path, ...]) -> tup
             interpreter = _interpreter_of(venv)
             if interpreter is not None and interpreter.is_dir():
                 wanted += [interpreter, interpreter.resolve()]
-    if connection.cwd is not None:
-        wanted.append(connection.cwd)
+    return wanted
+
+
+def visible(
+    wanted: Iterable[Path], hidden: tuple[Path, ...], *, writable: tuple[Path, ...] = ()
+) -> tuple[Path, ...]:
+    """The paths of `wanted` that are under a hidden folder, once each, `writable` left out."""
     shown: list[Path] = []
     for path in wanted:
-        if _under(path, hidden) and path not in shown and path not in connection.writable:
+        if under(path, hidden) and path not in shown and path not in writable:
             shown.append(path)
     return tuple(shown)
 
 
-def _bwrap(
-    bwrap: str, connection: McpStdioConnection, home: Path, hidden: tuple[Path, ...]
-) -> list[str]:
-    args = [bwrap, "--die-with-parent", "--new-session"]
-    if not connection.network:
-        args.append("--unshare-net")
-    args += ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
-    for root in hidden:
-        args += ["--tmpfs", str(root)]
-    for path in shown_paths(connection, hidden):
-        args += ["--ro-bind", str(path), str(path)]
-    args += ["--bind", str(home), str(home)]
-    for path in connection.writable:
-        args += ["--bind", str(path), str(path)]
-    args += ["--chdir", str(connection.cwd or home), "--"]
-    return args
+def shown_paths(connection: McpStdioConnection, hidden: tuple[Path, ...]) -> tuple[Path, ...]:
+    """What, under the hidden folders, the server needs to see (read-only)."""
+    wanted: list[Path] = [*connection.readable, *program_paths(connection.command)]
+    if connection.cwd is not None:
+        wanted.append(connection.cwd)
+    return visible(wanted, hidden, writable=connection.writable)
