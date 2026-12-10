@@ -133,6 +133,20 @@ class ConnectionsSettings(_Section):
     file: Path | None = None  # default: connections.toml next to this cim.toml
 
 
+class WorkerLimits(_Section):
+    """`[worker.limits]`: the systemd scope limits of a sandboxed `cim worker run`."""
+
+    memory_max: str = Field(default="1G", pattern=r"^[1-9][0-9]*[KMGT]?$")
+    tasks_max: int = Field(default=128, ge=16, le=65_536)  # threads count as tasks
+    cpu_quota: str = Field(default="100%", pattern=r"^[1-9][0-9]{0,3}%$")
+
+
+class WorkerConfig(_Section):
+    """`[worker]`: how `cim worker run` is sandboxed."""
+
+    limits: WorkerLimits = WorkerLimits()
+
+
 class CimConfig(_Section):
     """Everything `cim.toml` can say, with today's defaults for whatever it leaves out."""
 
@@ -145,6 +159,7 @@ class CimConfig(_Section):
     scorer: ScorerSettings = ScorerSettings()
     watchdog: WatchdogSettings = WatchdogSettings()
     connections: ConnectionsSettings = ConnectionsSettings()
+    worker: WorkerConfig = WorkerConfig()
 
     @property
     def store_path(self) -> Path:
@@ -173,6 +188,7 @@ _FILE_KEYS = (
     "scorer",
     "watchdog",
     "connections",
+    "worker",
 )
 
 

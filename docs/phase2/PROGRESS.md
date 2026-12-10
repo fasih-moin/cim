@@ -641,3 +641,51 @@ Newest entry last. Each entry: date, milestone, then done / in progress / blocke
   - start the facade with the usable connections only (O1);
   - a `cim connections reload` command (O3);
   - less frequent timed re-checks on a long-running daemon (O4).
+
+## 2026-12-11: worker sandbox, stage 1: the worker in a scope and a sandbox
+
+**Done** (branch `feat/worker-sandbox`, PR open for the owner's review)
+- **`cim worker run` is sandboxed by default.** The command plans the sandbox
+  (`cim.worker.sandbox`) and runs `cim worker run --in-sandbox` inside it.
+  - **Scope:** `cim-worker-<launch id>`, with `[worker.limits]` from `cim.toml` (defaults
+    1G, 128 tasks, 100% CPU).
+  - **bwrap:**
+    - read-only filesystem, private `/tmp`, fresh `HOME`, and its own process list;
+    - the user's home and runtime folder are hidden;
+    - shown back read-only: only the venv, its interpreter, the `cim` import root,
+      `cim.toml` and the socket file.
+  - **Network:** still on (stage 2 narrows it).
+  - **Credential:** the API key or auth token goes through the process environment only.
+  - **No silent fallback:** with no bwrap or no systemd user session, the command refuses
+    to start (exit 2).
+  - **`--no-sandbox`:** warns on stderr and is logged as `worker.warning`
+    (`sandbox_disabled`).
+- **Daemon:** a client in a `cim-worker-…` scope may call only `sessions.start`,
+  `sessions.turn`, `sessions.end`, `tools.list` and `tools.call`, and only on its own
+  sessions.
+  - Everything else is -32001.
+  - Each refusal is logged as `broker.client_refused`, and so are the existing
+    `cim-mcp-…`/`cim-skill-…` refusals.
+  - `worker.session_started` now records the client's scope.
+- **Shared helpers:** `sandbox.py` was split into shared helpers, with no change to how
+  servers launch (their unit and system tests are unchanged and pass).
+- **Tests:**
+  - unit tests for the exact argv, the environment allow-list, the secret never in argv,
+    each refusal, Ctrl-C forwarding, the daemon's per-scope allow-list and the CLI paths;
+  - a system test runs a scripted worker in the real sandbox against the production
+    daemon. It calls a tool, gets -32001 on `connections.approve` and the rest, can't read a
+    file planted in `$HOME`, sees only the socket in `$XDG_RUNTIME_DIR`, and can't leave its
+    scope;
+  - a second system test runs the real `cim worker run`, outer and inner.
+- **Docs:** design §4.2, §5.2, §8, §9, HANDOFF.md, `cim.example.toml`.
+
+**Found along the way**
+- The sandbox hides an `ant auth login` profile. A sandboxed worker therefore needs
+  `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`, and the command says so when it has neither.
+- bwrap's `--new-session` keeps the terminal's Ctrl-C from reaching the worker, and a
+  Ctrl-C to bwrap itself kills the worker before it can end its session. The launcher
+  therefore starts the sandbox in its own process group and passes SIGINT to the worker
+  only.
+
+**Next:** stage 2, limiting the worker's network to `api.anthropic.com:443`. Options go to
+the owner first.

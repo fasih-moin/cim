@@ -27,6 +27,8 @@ A worker model reaches MCP servers and Agent Skills **only through the CIM broke
 - **Sandbox:** stdio servers run in a systemd scope under bubblewrap. They have no network
   unless allowed, the filesystem is read-only, and the user's home and runtime folder are
   hidden.
+  `cim worker run` runs the worker the same way, in a `cim-worker-…` scope. The daemon then
+  lets it call only the session and tool methods (design §4.2).
 - **Two kinds of worker:**
   - `cim worker run`: Claude Sonnet 5.5 through the Claude API;
   - `cim broker mcp`: any MCP client, such as Claude Code, uses CIM as its only MCP server.
@@ -93,17 +95,30 @@ A worker model reaches MCP servers and Agent Skills **only through the CIM broke
    because the owner has no API credits yet. To do it:
 
    ```bash
-   ant auth login       # Anthropic's CLI is installed in ~/.local/bin; or put
-                        # ANTHROPIC_API_KEY in the gitignored .env next to cim.toml
+   # put ANTHROPIC_API_KEY in the gitignored .env next to cim.toml (the sandboxed worker
+   # cannot use an `ant auth login` profile)
    cim broker serve --config ~/cim-live/cim.toml &
    cim worker run --config ~/cim-live/cim.toml --task "What time is it in Tokyo?" --connections time
    ```
+
+   The worker runs sandboxed. The sandbox hides an `ant auth login` profile, so use
+   `ANTHROPIC_API_KEY` (in the environment or the `.env`) or `ANTHROPIC_AUTH_TOKEN`.
+   `--no-sandbox` can use the profile, but the run is then logged as a warning.
 
    Then add the result to `LIVE_TEST_REPORT.md`, under "Not tested live".
 
    If Claude Code warns that its own `/login` is expiring, run `/login` first. Otherwise
    Claude Code may switch to the `ant` sign-in and bill its conversation to that Console
    organization.
+
+### The worker sandbox (in progress)
+
+Brief: run `cim worker run` in a sandbox, in two stages, one PR each.
+
+| Stage | What | State |
+|---|---|---|
+| 1 | The worker in a `cim-worker-…` scope under bubblewrap; the daemon allows that scope only `sessions.start/turn/end` and `tools.list/call`, and logs each refusal | PR open |
+| 2 | Network limited to `api.anthropic.com:443` (today it is fully on) | Next: options to be proposed to the owner first |
 
 ### Suggested follow-ups (from the report; not required by the brief)
 
@@ -131,7 +146,7 @@ A worker model reaches MCP servers and Agent Skills **only through the CIM broke
 src/cim/connections/   config, secrets, registry, manifest, sandbox, mcp_client, skills,
                        rules, redact, evidence, events, eventlog, broker, watchdog, daemon,
                        client, editing, facade, cli
-src/cim/worker/        model (AnthropicModelClient, ScriptedModelClient), loop, cli
+src/cim/worker/        model (AnthropicModelClient, ScriptedModelClient), loop, sandbox, cli
 src/cim/dashboard/     connections.py, connections_page.py (+ the Phase 1 board)
 docs/phase2/           research/, design/, PROGRESS.md, LIVE_TEST_REPORT.md
 connections.example.toml   an annotated example
@@ -142,7 +157,7 @@ connections.example.toml   an annotated example
 ```bash
 cim broker serve | status | stop | mcp
 cim connections list | status | add | remove | connect | disconnect | review | approve | watch
-cim worker run --task "…" [--connections a,b] [--effort low] [--max-turns 30] [--token-budget 200000]
+cim worker run --task "…" [--connections a,b] [--effort low] [--max-turns 30] [--token-budget 200000] [--no-sandbox]
 cim log verify | anchor
 cim dashboard --db <store> [--actions]          # /connections
 ```
