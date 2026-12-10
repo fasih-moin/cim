@@ -144,6 +144,11 @@ def test_a_sandboxed_server_that_dies_is_found_and_its_scope_is_gone(tmp_path: P
                 with anyio.fail_after(20):  # the watchdog finds it; nobody calls
                     while b.state("fs").status is Status.CONNECTED:
                         await anyio.sleep(0.05)
+                    # The broker logs the disconnect, then awaits the server's exit, then logs
+                    # process_exited: under load the status changes well before the last event.
+                    # (An earlier process_exited is in the log already, from the first connect.)
+                    while not isinstance(list(log.records())[-1].event, ProcessExited):
+                        await anyio.sleep(0.05)
                 state = b.state("fs")
                 assert (state.status, state.status_reason) == (Status.ERROR, "server_crashed")
                 kinds = [r.event.event for r in log.records()]
